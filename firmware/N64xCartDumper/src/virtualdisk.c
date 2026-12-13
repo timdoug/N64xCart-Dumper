@@ -14,11 +14,14 @@
 #include "bsp/board_api.h"
 #include "tusb.h"
 #include "n64cartinterface.h"
+#include <ctype.h>
 
 #if CFG_TUD_MSC
 
 // whether host does safe-eject
 static bool ejected = false;
+
+static void save_tracking_reset(void);
 
 #define CLUSTER_UP_SHIFT 0u
 #define CLUSTER_UP_MUL (1u << CLUSTER_UP_SHIFT)
@@ -251,7 +254,13 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
   {
     if (start)
     {
-      // load disk storage
+      // load disk storage. After an eject, the host reads the generated
+      // directory and FAT again, so the tracking of earlier writes is
+      // reset. A failed FlashRAM write-back and a failed SRAM restore are
+      // kept. A load without an eject before it keeps the tracking.
+      if (ejected) {
+        save_tracking_reset();
+      }
     }else
     {
       // unload disk storage, once any cached FlashRAM data is on the
@@ -465,6 +474,341 @@ static uint16_t fat_entry(uint32_t n)
     return FAT_BAD_CLUSTER;
 }
 
+// Save files, the only writable data on the volume.
+enum save_file {
+    SAVE_EEP,
+    SAVE_FLA,
+    SAVE_FLA_FLIP,
+    SAVE_EEP_FLIP,
+    SAVE_COUNT,
+};
+
+// 8.3 names of each save file, for a FlashRAM (index 0) or any other cart
+// (index 1). The flipped save RAM file has a different extension for
+// FlashRAM and SRAM.
+static const char save_names[SAVE_COUNT][2][12] = {
+    [SAVE_EEP]      = { "ROM     EEP", "ROM     EEP" },
+    [SAVE_FLA]      = { "ROM     FLA", "ROM     FLA" },
+    [SAVE_FLA_FLIP] = { "ROMF    FLA", "ROMF    RAM" },
+    [SAVE_EEP_FLIP] = { "ROMF    EEP", "ROMF    EEP" },
+};
+
+// Long names of each save file, indexed as save_names.
+static const char *const save_long_names[SAVE_COUNT][2] = {
+    [SAVE_EEP]      = { "ROM.eep", "ROM.eep" },
+    [SAVE_FLA]      = { "ROM.fla", "ROM.fla" },
+    [SAVE_FLA_FLIP] = { "ROMF.flash", "ROMF.ram" },
+    [SAVE_EEP_FLIP] = { "ROMF.eeprom", "ROMF.eeprom" },
+};
+
+// Index into save_names and save_long_names for this cart.
+static uint32_t save_name_index(void)
+{
+    return (gFramPresent != 0) ? 0 : 1;
+}
+
+// Attributes of the directory entry of save file f. The SRAM save is
+// read-only if the FlashRAM probe changed its first bytes and the restore
+// failed.
+static uint8_t save_attr(enum save_file f)
+{
+    if (gSRAMRestoreFailed && ((f == SAVE_FLA) || (f == SAVE_FLA_FLIP))) {
+        return ATTR_READONLY;
+    }
+
+    return 0;
+}
+
+// Offsets of the 13 characters in a long name entry.
+static const uint8_t lfn_char_offsets[13] = { 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30 };
+
+// First and last entry of each root directory sector, as last written by
+// the host. The long name of an entry at the start of a sector begins at
+// the end of the previous sector. Entries 0 and 15 of the generated sector
+// 0 are the volume label and a free entry, so the zero initial values
+// match the generated directory.
+static uint8_t root_first_entry[ROOT_DIRECTORY_SECTORS][sizeof(struct dir_entry)];
+static uint8_t root_last_entry[ROOT_DIRECTORY_SECTORS][sizeof(struct dir_entry)];
+
+enum long_name {
+    LONG_NAME_NONE,
+    LONG_NAME_MATCH,
+    LONG_NAME_OTHER,
+};
+
+// Compares the long name of short entry e of data with name, apart from
+// case. The long name entries come just before the short entry, last part
+// first, each with the checksum of the short name. For entry 0, prev is
+// the last entry of the previous sector, or NULL in the first sector, and
+// only a long name of one entry, in prev, is checked; a longer one counts
+// as another name.
+static enum long_name dir_long_name(const uint8_t *data, uint32_t e, const uint8_t *prev, const char *name)
+{
+    uint8_t checksum = ChkSum(data + (e * sizeof(struct dir_entry)));
+    if (e != 0) {
+        prev = data + ((e - 1u) * sizeof(struct dir_entry));
+    } else if (prev == NULL) {
+        return LONG_NAME_NONE;
+    }
+
+    if ((prev[11] != 0x0F) || (prev[0] == 0xE5) || (prev[13] != checksum)) {
+        return LONG_NAME_NONE;
+    }
+
+    if (e == 0) {
+        // Check the entry from the previous sector on its own.
+        data = prev;
+        e = 1;
+    }
+
+    size_t len = 0;
+    size_t name_len = strlen(name);
+    for (uint32_t sequence = 1; sequence <= e; sequence += 1) {
+        const uint8_t *lfn = data + ((e - sequence) * sizeof(struct dir_entry));
+        if ((lfn[11] != 0x0F) || (lfn[0] == 0xE5) || (lfn[13] != checksum) ||
+            ((lfn[0] & 0x1Fu) != sequence)) {
+            return LONG_NAME_OTHER;
+        }
+
+        for (uint32_t c = 0; c < 13; c += 1) {
+            uint16_t ch = (uint16_t)(lfn[lfn_char_offsets[c]] | (lfn[lfn_char_offsets[c] + 1u] << 8));
+            if ((ch == 0x0000) || (ch == 0xFFFF)) {
+                break;
+            }
+
+            if ((len >= name_len) || (ch > 0x7F) ||
+                (toupper(ch) != toupper((unsigned char)name[len]))) {
+                return LONG_NAME_OTHER;
+            }
+
+            len += 1;
+        }
+
+        if ((lfn[0] & 0x40u) != 0) {
+            return (len == name_len) ? LONG_NAME_MATCH : LONG_NAME_OTHER;
+        }
+    }
+
+    return LONG_NAME_OTHER;
+}
+
+// FAT cluster number of the first cluster of save file f.
+static uint32_t save_first_cluster(enum save_file f)
+{
+    static const uint32_t starts[SAVE_COUNT] = {
+        [SAVE_EEP]      = EEPROM_CLUSTER_START,
+        [SAVE_FLA]      = FLASHRAM_CLUSTER_START,
+        [SAVE_FLA_FLIP] = FLASHRAMFLIP_CLUSTER_START,
+        [SAVE_EEP_FLIP] = EEPROMFLIP_CLUSTER_START,
+    };
+
+    return starts[f] + 2u;
+}
+
+// Number of clusters listed for save file f.
+static uint32_t save_cluster_count(enum save_file f)
+{
+    if ((f == SAVE_EEP) || (f == SAVE_EEP_FLIP)) {
+        return (gEepromSize != 0) ? 1u : 0u;
+    }
+
+    return save_ram_size() / CLUSTER_SIZE;
+}
+
+static bool save_has_cluster(enum save_file f, uint32_t cluster)
+{
+    uint32_t first = save_first_cluster(f);
+    return (cluster >= first) && (cluster < first + save_cluster_count(f));
+}
+
+// File data is placed by the host from cached copies of the root
+// directory and the FAT. Writes to those are dropped, but the sectors are
+// examined to check that a write to the clusters of a save file comes
+// from that file.
+//
+// When the host deletes or renames a save file, the clusters of that file
+// become the only free space on the volume, and the next file the host
+// creates, such as a macOS ._ file, lands on the save memory. A write to
+// save file f therefore fails unless all of these hold, in the root
+// directory and FAT sectors as last written by the host:
+//
+// - A file entry with the short name of f, and either the long name of f
+//   or only the short name, starts at the first cluster of f, or at
+//   cluster 0. A file truncated by cp has start cluster 0 until the new
+//   data is written.
+// - Every other entry starts outside the clusters of f.
+// - The only FAT entries that link to a cluster of f are the links
+//   between consecutive clusters of f.
+// - The root directory lists only files. The generated volume does not
+//   have any folders, so a folder is one the host created on the clusters
+//   of a deleted save file. The entries of the files in it are written to
+//   that folder, outside the root directory, and are never examined.
+//
+// Bit n of save_named[f] is set while root directory sector n holds an
+// entry of the first kind, bit n of save_foreign_dir[f] while root
+// directory sector n holds an entry of the second kind, bit n of
+// save_foreign_fat[f][c] while sector n of FAT copy c holds an entry of
+// the third kind, and bit n of save_folders while root directory sector n
+// holds a folder. Each FAT copy has its own bits, so that a sector of one
+// copy written without the link does not clear a link in the other. The
+// generated directory lists every save file in sector 0.
+//
+// The long name of the first entry of a sector can start in the previous
+// sector, so the first entry of each sector has its own bits in
+// save_named_first[f] and save_foreign_first[f]. They are set again from
+// root_first_entry whenever the previous sector is written.
+//
+// A save file replaced under the same name stays writable. This
+// protection depends on the host writing the directory and FAT changes
+// before the data of a new file.
+static uint32_t save_named[SAVE_COUNT] = { 1u, 1u, 1u, 1u };
+static uint32_t save_named_first[SAVE_COUNT];
+static uint32_t save_foreign_dir[SAVE_COUNT];
+static uint32_t save_foreign_first[SAVE_COUNT];
+static uint64_t save_foreign_fat[SAVE_COUNT][FAT_COUNT];
+static uint32_t save_folders;
+
+static_assert(ROOT_DIRECTORY_SECTORS <= 32, "");
+static_assert(SECTORS_PER_FAT <= 64, "");
+
+// Sets the tracking to match the generated volume, which lists every save
+// file in sector 0 of the root directory.
+static void save_tracking_reset(void)
+{
+    for (uint32_t f = 0; f < SAVE_COUNT; f += 1) {
+        save_named[f] = 1u;
+        save_named_first[f] = 0;
+        save_foreign_dir[f] = 0;
+        save_foreign_first[f] = 0;
+        for (uint32_t c = 0; c < FAT_COUNT; c += 1) {
+            save_foreign_fat[f][c] = 0;
+        }
+    }
+
+    save_folders = 0;
+    memset(root_first_entry, 0, sizeof(root_first_entry));
+    memset(root_last_entry, 0, sizeof(root_last_entry));
+}
+
+// Start cluster of a directory entry, from bytes 20-21 (high half) and
+// 26-27 (low half).
+static uint32_t dir_entry_start(const uint8_t *entry)
+{
+    return (uint32_t)entry[26] | ((uint32_t)entry[27] << 8) |
+           ((uint32_t)entry[20] << 16) | ((uint32_t)entry[21] << 24);
+}
+
+// Returns true for free and deleted entries, the volume label and long
+// name entries (attribute 0x0F, which includes the label bit). The name is
+// in bytes 0-10 and the attributes in byte 11.
+static bool dir_entry_skipped(const uint8_t *entry)
+{
+    return (entry[0] == 0x00) || (entry[0] == 0xE5) || ((entry[11] & ATTR_VOLUME_LABEL) != 0);
+}
+
+// Sets bit `sector` of named[f] or foreign[f] for each save file f that
+// entry e of data names or overlaps. prev is the last entry of the
+// previous sector, or NULL in the first sector.
+static void save_dir_entry_check(uint32_t sector, const uint8_t *data, uint32_t e, const uint8_t *prev,
+                                 uint32_t *named_bits, uint32_t *foreign_bits)
+{
+    const uint8_t *entry = data + (e * sizeof(struct dir_entry));
+    if (dir_entry_skipped(entry)) {
+        return;
+    }
+
+    uint32_t start = dir_entry_start(entry);
+    bool folder = (entry[11] & ATTR_DIR) != 0;
+    for (uint32_t f = 0; f < SAVE_COUNT; f += 1) {
+        // Only the name listed for this cart counts. ROMF.RAM renamed
+        // to ROMF.FLA then fails the check, and so does a long name
+        // changed while the short name stays. With a matching long name,
+        // any short name counts: a host that creates ROMF.eeprom or
+        // ROMF.flash again gives it a short name such as ROMF~1.EEP.
+        enum long_name long_name = dir_long_name(data, e, prev, save_long_names[f][save_name_index()]);
+        bool named = (long_name == LONG_NAME_MATCH) ||
+                     ((long_name == LONG_NAME_NONE) &&
+                      (memcmp(entry, save_names[f][save_name_index()], 11) == 0));
+        if (named && !folder && ((start == save_first_cluster(f)) || (start == 0))) {
+            named_bits[f] |= 1u << sector;
+        } else if (!named && save_has_cluster(f, start)) {
+            foreign_bits[f] |= 1u << sector;
+        }
+    }
+}
+
+// Checks the first entry of a root directory sector again, against the
+// last entry of the previous sector.
+static void save_dir_first_entry_check(uint32_t sector)
+{
+    for (uint32_t f = 0; f < SAVE_COUNT; f += 1) {
+        save_named_first[f] &= ~(1u << sector);
+        save_foreign_first[f] &= ~(1u << sector);
+    }
+
+    const uint8_t *prev = (sector != 0) ? root_last_entry[sector - 1u] : NULL;
+    save_dir_entry_check(sector, root_first_entry[sector], 0, prev, save_named_first, save_foreign_first);
+}
+
+static void save_dir_sector_written(uint32_t sector, const uint8_t *data)
+{
+    memcpy(root_first_entry[sector], data, sizeof(struct dir_entry));
+    memcpy(root_last_entry[sector], data + SECTOR_SIZE - sizeof(struct dir_entry), sizeof(struct dir_entry));
+
+    save_folders &= ~(1u << sector);
+    for (uint32_t f = 0; f < SAVE_COUNT; f += 1) {
+        save_named[f] &= ~(1u << sector);
+        save_foreign_dir[f] &= ~(1u << sector);
+    }
+
+    for (uint32_t e = 0; e < (SECTOR_SIZE / sizeof(struct dir_entry)); e += 1) {
+        const uint8_t *entry = data + (e * sizeof(struct dir_entry));
+        if (!dir_entry_skipped(entry) && ((entry[11] & ATTR_DIR) != 0)) {
+            save_folders |= 1u << sector;
+        }
+
+        if (e != 0) {
+            save_dir_entry_check(sector, data, e, NULL, save_named, save_foreign_dir);
+        }
+    }
+
+    save_dir_first_entry_check(sector);
+    if ((sector + 1u) < ROOT_DIRECTORY_SECTORS) {
+        save_dir_first_entry_check(sector + 1u);
+    }
+}
+
+static void save_fat_sector_written(uint32_t copy, uint32_t sector, const uint8_t *data)
+{
+    for (uint32_t f = 0; f < SAVE_COUNT; f += 1) {
+        save_foreign_fat[f][copy] &= ~(1ull << sector);
+        for (uint32_t x = 0; x < (SECTOR_SIZE / 2u); x += 1) {
+            uint32_t n = (sector * (SECTOR_SIZE / 2u)) + x;
+            uint32_t next = (uint32_t)data[x * 2] | ((uint32_t)data[x * 2 + 1] << 8);
+
+            // The only link to a cluster of f is from the cluster before
+            // it in f.
+            if (save_has_cluster(f, next) && !(save_has_cluster(f, n) && (next == n + 1u))) {
+                save_foreign_fat[f][copy] |= 1ull << sector;
+                break;
+            }
+        }
+    }
+}
+
+static bool save_writable(enum save_file f)
+{
+    for (uint32_t c = 0; c < FAT_COUNT; c += 1) {
+        if (save_foreign_fat[f][c] != 0) {
+            return false;
+        }
+    }
+
+    return (save_attr(f) & ATTR_READONLY) == 0 &&
+           ((save_named[f] | save_named_first[f]) != 0) &&
+           ((save_foreign_dir[f] | save_foreign_first[f]) == 0) && (save_folders == 0);
+}
+
 #define min(x, y) (x < y ? x : y)
 static volatile uint32_t lock = 0;
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf, uint32_t buf_size)
@@ -541,7 +885,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     uint32_t size = 2 * 1024;
                     assert(cluster_offset == (EEPROM_CLUSTER_START + 2));
                     if (gEepromSize != 0) {
-                      init_dir_entry(++entries, "ROM     EEP", "ROM.eep", cluster_offset, gEepromSize, 0);
+                      init_dir_entry(++entries, save_names[SAVE_EEP][save_name_index()], save_long_names[SAVE_EEP][save_name_index()], cluster_offset, gEepromSize, save_attr(SAVE_EEP));
                       entries++;
                     }
 
@@ -549,9 +893,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     assert(cluster_offset == (FLASHRAM_CLUSTER_START + 2));
                     size = 128 * 1024;
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
-                      // After a failed restore of the bytes changed by the
-                      // FlashRAM probe, the SRAM save files are read-only.
-                      init_dir_entry(++entries, "ROM     FLA", "ROM.fla", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
+                      init_dir_entry(++entries, save_names[SAVE_FLA][save_name_index()], save_long_names[SAVE_FLA][save_name_index()], cluster_offset, save_ram_size(), save_attr(SAVE_FLA)); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
                       entries++;
                     }
 
@@ -571,11 +913,8 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     size = 128 * 1024;
                     assert(cluster_offset == (FLASHRAMFLIP_CLUSTER_START + 2));
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
-                      if (gFramPresent != false) {
-                        init_dir_entry(++entries, "ROMF    FLA", "ROMF.flash", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // Same as N64 just byteflipped, fla for Ares emulator support.
-                      } else {
-                        init_dir_entry(++entries, "ROMF    RAM", "ROMF.ram", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // Same as N64 just byteflipped, ram for Ares emulator support.
-                      }
+                      // Same as N64 just byteflipped, .flash or .ram for ares.
+                      init_dir_entry(++entries, save_names[SAVE_FLA_FLIP][save_name_index()], save_long_names[SAVE_FLA_FLIP][save_name_index()], cluster_offset, save_ram_size(), save_attr(SAVE_FLA_FLIP));
                       entries++;
                     }
 
@@ -583,7 +922,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     size = 2 * 1024;
                     assert(cluster_offset == (EEPROMFLIP_CLUSTER_START + 2));
                     if (gEepromSize != 0) {
-                      init_dir_entry(++entries, "ROMF    EEP", "ROMF.eeprom", cluster_offset, gEepromSize, 0);
+                      init_dir_entry(++entries, save_names[SAVE_EEP_FLIP][save_name_index()], save_long_names[SAVE_EEP_FLIP][save_name_index()], cluster_offset, gEepromSize, save_attr(SAVE_EEP_FLIP));
                       entries++;
                     }
 
@@ -777,12 +1116,17 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
     } else {
         lba--;
         if (lba < SECTORS_PER_FAT * FAT_COUNT) {
-            return 512; // Not writable.
+            // FAT writes are dropped after checking for links into the
+            // save files.
+            save_fat_sector_written(lba / SECTORS_PER_FAT, lba % SECTORS_PER_FAT, buffer);
+            return 512;
         } else {
             lba -= SECTORS_PER_FAT * FAT_COUNT;
             if (lba < ROOT_DIRECTORY_SECTORS) {
-                // we don't support that many directory entries actually
-                return 512; // Not writable.
+                // Directory writes are dropped after recording which save
+                // files are still listed.
+                save_dir_sector_written(lba, buffer);
+                return 512;
             } else {
                 lba -= ROOT_DIRECTORY_SECTORS;
                 uint cluster = lba >> CLUSTER_SHIFT;
@@ -794,14 +1138,16 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                   if (cluster == CARTTEST_CLUSTER_START) {
                         return -1;
                   } else if (cluster == EEPROMFLIP_CLUSTER_START) {
-                      if (!eeprom_write_sector(cluster_offset, buffer)) {
+                      if (!save_writable(SAVE_EEP_FLIP) || !eeprom_write_sector(cluster_offset, buffer)) {
                         return -1;
                       }
                   } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
                       // Write SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
 
-                      if (gFramPresent != 0) {
+                      if (!save_writable(SAVE_FLA_FLIP)) {
+                        return -1;
+                      } else if (gFramPresent != 0) {
                         if (!FlashRamWrite512B(address, buffer, true)) {
                           return -1;
                         }
@@ -819,7 +1165,9 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                   } else if ((cluster >= FLASHRAM_CLUSTER_START) && (cluster < FLASHRAM_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
                       // Write SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      if (gFramPresent != 0) {
+                      if (!save_writable(SAVE_FLA)) {
+                        return -1;
+                      } else if (gFramPresent != 0) {
                         if (!FlashRamWrite512B(address, buffer, false)) {
                           return -1;
                         }
@@ -831,7 +1179,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
-                      if (!eeprom_write_sector(cluster_offset, buffer)) {
+                      if (!save_writable(SAVE_EEP) || !eeprom_write_sector(cluster_offset, buffer)) {
                         return -1;
                       }
                   } else {
