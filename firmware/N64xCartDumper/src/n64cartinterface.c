@@ -40,6 +40,7 @@ static char gpio_is_output = 0;
 uint32_t gRomSize = 64 * 1024 * 1024;
 uint32_t gFramPresent = 0;
 uint32_t gSRAMPresent = 1;
+bool gEepromReadFailed = false;
 uint8_t gFlashType = 0;
 uint32_t gCICType = 0xFF;
 uint16_t gGameTitle[0x16];
@@ -274,8 +275,13 @@ void cartio_init()
 
     // EEPROM init.
     InitEeprom(N64_EEPROM_DAT);
+    // Hide the EEPROM files if the info command succeeds but a read
+    // fails. The failed read is reported in CartTest.txt.
     uint8_t Buffer[512];
-    ReadEepromData(0, Buffer);
+    if (!ReadEepromData(0, Buffer)) {
+        gEepromReadFailed = (gEepromSize != 0);
+        gEepromSize = 0;
+    }
 
     // Do cart test and get cart data. Start with the CIC hello protocol.
     uint8_t CICHello = 0;

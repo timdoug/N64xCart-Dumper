@@ -23,6 +23,9 @@
 #include "generated/joybus.pio.h"
 #include "joybus.h"
 
+// Number of times each EEPROM command is sent before giving up.
+#define EEPROM_ATTEMPTS 11
+
 uint32_t ReadCount = 0;
 uint32_t gEepromSize = 0;
 
@@ -151,10 +154,10 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     }
 }
 
-void __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer) 
+bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
 {
     if (gEepromSize == 0) {
-        return;
+        return false;
     }
 
     // Read the eeprom.
@@ -165,10 +168,9 @@ void __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
         int resultLen;
         convertToPio(probeResponse, 2, result, &resultLen);
 
-        uint32_t firstInput;
-        uint32_t retries = 0;
-        do {
-            // Send the read command
+        uint32_t firstInput = 0xFFFFFFFF;
+        for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
+            // Send the command
             pio_sm_set_enabled(pio, 0, false);
             pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
             pio_sm_set_enabled(pio, 0, true);
@@ -176,13 +178,12 @@ void __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
             for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
 
             firstInput = GetInputWithTimeout();
-            if (retries > 10) {
-                gEepromSize = 0;
-                return;
-            }
-            retries += 1;
+        }
 
-        } while (firstInput == 0xFFFFFFFF);
+        if (firstInput == 0xFFFFFFFF) {
+            return false;
+        }
+
         // Read the incoming data from the cart.
         buffer[(uint)ReadIndex * 8] = (uint8_t)firstInput;
         for (int i = 1; i < 8; i += 1) {
@@ -190,10 +191,16 @@ void __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
         }
         sleep_us(200);
     }
+
+    return true;
 }
 
-void __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
+bool __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
 {
+    if (gEepromSize == 0) {
+        return false;
+    }
+
     // Write the eeprom.
     for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
         // Construct the write command.
@@ -206,10 +213,9 @@ void __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
         int resultLen;
         convertToPio(probeResponse, 10, result, &resultLen);
 
-        uint32_t firstInput;
-        uint32_t retries = 0;
-        do {
-            // Send the read command
+        uint32_t firstInput = 0xFFFFFFFF;
+        for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
+            // Send the command
             pio_sm_set_enabled(pio, 0, false);
             pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
             pio_sm_set_enabled(pio, 0, true);
@@ -217,13 +223,12 @@ void __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
             for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
 
             firstInput = GetInputWithTimeout();
-            if (retries > 10) {
-                gEepromSize = 0;
-                return;
-            }
-            retries += 1;
+        }
 
-        } while (firstInput == 0xFFFFFFFF);
+        if (firstInput == 0xFFFFFFFF) {
+            return false;
+        }
+
         // Read the incoming data from the cart.
         uint8_t response[2];
         response[0] = (uint8_t)firstInput;
@@ -233,4 +238,6 @@ void __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
 
         sleep_us(200);
     }
+
+    return true;
 }

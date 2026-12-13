@@ -52,6 +52,10 @@ extern uint32_t gRomSize;
 extern uint32_t readarr[32768];
 extern uint32_t gFramPresent;
 extern uint32_t gSRAMPresent;
+
+// Set if the EEPROM answered the info command at power-up but the first
+// read failed. The EEPROM files are then not listed.
+extern bool gEepromReadFailed;
 extern uint8_t gFlashType;
 extern uint32_t gCICType;
 extern uint16_t gGameTitle[0x16];

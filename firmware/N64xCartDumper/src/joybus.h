@@ -7,9 +7,16 @@
  */
 
 #pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
 void InitEeprom(uint dataPin);
 void InitEepromClock(uint clockpin);
-void ReadEepromData(uint32_t offset, uint8_t *buffer);
-void WriteEepromData(uint32_t offset, uint8_t *buffer);
+
+// Each call transfers 64 blocks (512 bytes) starting at block offset.
+// Both return false if an EEPROM command times out.
+bool ReadEepromData(uint32_t offset, uint8_t *buffer);
+bool WriteEepromData(uint32_t offset, uint8_t *buffer);
 
 extern uint32_t gEepromSize;
