@@ -18,6 +18,11 @@
 #define LATCH_DELAY_US 1
 #define LATCH_DELAY_NS (110 / 14)
 
+// Upper bounds for FlashRAM operations. On timeout the USB command fails,
+// so a removed cart or a bad contact cannot hang the firmware.
+#define FLASHRAM_ERASE_TIMEOUT_US   (5u * 1000u * 1000u)
+#define FLASHRAM_PROGRAM_TIMEOUT_US (1000u * 1000u)
+
 #define CART_ADDRESS_START (0x10000000)
 #define SRAM_ADDRESS_START (0x08000000)
 uint32_t readarr[32768];
@@ -427,7 +432,28 @@ void write16(uint16_t value)
     gpio_put(N64_WRITE, true);
 }
 
-void FlashRamEraseBlock128B(uint32_t offset)
+// Polls the FlashRAM status until the ID word reads back, which happens
+// once an erase or program has finished. Returns false on timeout.
+static bool FlashRamWaitReady(uint32_t timeout_us)
+{
+    uint32_t start = time_us_32();
+    do {
+        busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
+        set_address(SRAM_ADDRESS_START + 0x10000);
+        write32(0xE1000000);
+
+        set_address(SRAM_ADDRESS_START);
+        readarr[0] = (((uint32_t)read16()) << 16) | (read16());
+        readarr[1] = (((uint32_t)read16()) << 16) | (read16());
+        if (readarr[0] == 0x11118001) {
+            return true;
+        }
+    } while ((time_us_32() - start) < timeout_us);
+
+    return false;
+}
+
+static bool FlashRamEraseBlock128B(uint32_t offset)
 {
     // Set erase address.
     set_address(0x08000000 + 0x10000);
@@ -441,17 +467,10 @@ void FlashRamEraseBlock128B(uint32_t offset)
     set_address(0x08000000 + 0x10000);
     write32(0xD2000000);
 
-    do {
-        set_address(SRAM_ADDRESS_START + 0x10000);
-        write32(0xE1000000);
-
-        set_address(SRAM_ADDRESS_START);
-        readarr[0] = (((uint32_t)read16()) << 16) | (read16());
-        readarr[1] = (((uint32_t)read16()) << 16) | (read16());
-    } while (readarr[0] != 0x11118001);
+    return FlashRamWaitReady(FLASHRAM_ERASE_TIMEOUT_US);
 }
 
-void FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
+bool FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
 {
     // FLashtype 0x1E devides the set read address by 2x.
     for (uint8_t x = 0; x < 4; x += 1) {
@@ -492,7 +511,9 @@ void FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
         }
 
         if (EraseNeeded != false) {
-            FlashRamEraseBlock128B(offset / 128);
+            if (!FlashRamEraseBlock128B(offset / 128)) {
+                return false;
+            }
         } else if (WriteNeeded == false) {
             continue;
         }
@@ -525,16 +546,12 @@ void FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
         set_address(0x08000000 + 0x10000);
         write32(0xD2000000);
 
-        do {
-            busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
-            set_address(SRAM_ADDRESS_START + 0x10000);
-            write32(0xE1000000);
-
-            set_address(SRAM_ADDRESS_START);
-            readarr[0] = (((uint32_t)read16()) << 16) | (read16());
-            readarr[1] = (((uint32_t)read16()) << 16) | (read16());
-        } while (readarr[0] != 0x11118001);
+        if (!FlashRamWaitReady(FLASHRAM_PROGRAM_TIMEOUT_US)) {
+            return false;
+        }
     }
+
+    return true;
 }
 
 void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)

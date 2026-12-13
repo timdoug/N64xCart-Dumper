@@ -70,26 +70,18 @@ void __time_critical_func(InitEepromClock)(uint clockpin)
     pio_sm_set_enabled(pio_1, 1, true);
 }
 
-uint32_t GetInputWithTimeout(void)
+// Returns the next byte received from the cart, or 0xFFFFFFFF if no byte
+// arrives within 1 ms. A whole byte takes 32 us on the wire.
+static uint32_t GetInputWithTimeout(void)
 {
-    uint32_t lastWriteTime = time_us_32();
-    while (1) {
-        if(pio_sm_is_rx_fifo_empty(pio, 0)) {
-            uint32_t now = time_us_32();
-            uint32_t diff = now - lastWriteTime;
-
-            // Send the eeprom data if it's been ?Seconds since the last eeprom write
-            // Reset the lastWriteTime to 0 and don't sent the data unless we get another write
-            if (lastWriteTime != 0 && diff > 1000) {
-                lastWriteTime = 0;
-                break;
-            }
-        } else {
-            return pio_sm_get(pio, 0);
+    uint32_t start = time_us_32();
+    while (pio_sm_is_rx_fifo_empty(pio, 0)) {
+        if ((time_us_32() - start) > 1000) {
+            return 0xFFFFFFFF;
         }
     }
 
-    return 0xFFFFFFFF;
+    return pio_sm_get(pio, 0);
 }
 
 pio_sm_config config;
@@ -134,8 +126,8 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     uint32_t buffer[3];
     buffer[0] = GetInputWithTimeout();
     if (buffer[0] == 0) {
-        buffer[1] = pio_sm_get_blocking(pio, 0);
-        buffer[2] = pio_sm_get_blocking(pio, 0);
+        buffer[1] = GetInputWithTimeout();
+        buffer[2] = GetInputWithTimeout();
 
         // Determine the size of the EEPROM.
         if (buffer[1] == 0x80) {
@@ -187,7 +179,12 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
         // Read the incoming data from the cart.
         buffer[(uint)ReadIndex * 8] = (uint8_t)firstInput;
         for (int i = 1; i < 8; i += 1) {
-            buffer[(uint)i + (uint)ReadIndex * 8] = (uint8_t)pio_sm_get_blocking(pio, 0);
+            uint32_t input = GetInputWithTimeout();
+            if (input == 0xFFFFFFFF) {
+                return false;
+            }
+
+            buffer[(uint)i + (uint)ReadIndex * 8] = (uint8_t)input;
         }
         sleep_us(200);
     }

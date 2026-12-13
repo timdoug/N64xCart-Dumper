@@ -43,7 +43,7 @@ void set_address(uint32_t address);
 uint16_t read16();
 void write32(uint32_t value);
 void write16(uint16_t value);
-void FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip);
+bool FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip);
 void FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip);
 void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
 void SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);

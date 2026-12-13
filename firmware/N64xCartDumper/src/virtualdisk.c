@@ -693,7 +693,9 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
 
                       if (gFramPresent != 0) {
-                        FlashRamWrite512B(address, buffer, true);
+                        if (!FlashRamWrite512B(address, buffer, true)) {
+                          return -1;
+                        }
 
                       } else {
                         address += 0x08000000;
@@ -708,7 +710,9 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       // TODO: support Dezaemon's banked SRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
-                        FlashRamWrite512B(address, buffer, false);
+                        if (!FlashRamWrite512B(address, buffer, false)) {
+                          return -1;
+                        }
                       } else {
                         address += 0x08000000;
                         SRAMWrite512B(address, buffer, false);
