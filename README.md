@@ -15,7 +15,7 @@ This repository contains:
 - `hardware-v1.1/` - legacy hardware files, retained for reference only.
 - `extras/` - extra project files, if any.
 
-The device appears to the computer as a USB mass storage device. The virtual FAT16 disk exposes N64 cartridge data and save data files such as ROM, EEPROM, SRAM and FlashRAM where supported by the firmware.
+The device appears to the computer as a USB mass storage device. The virtual FAT16 disk exposes N64 cartridge data and save data files such as ROM, EEPROM, SRAM and FlashRAM where supported by the firmware. See [Using the Device](#using-the-device) before writing save data back to a cartridge.
 
 ## Origin and Credits
 
@@ -81,6 +81,40 @@ cmake --build .
 The default build is for hardware v2.1, which has the status LED on GPIO29. For the legacy v1.1 board, which has the LED on GPIO26, configure with `cmake -DN64XCART_LED_PIN=26 ..`.
 
 You will need a working Raspberry Pi Pico / RP2040 build environment, including the Pico SDK, CMake, a supported ARM GCC toolchain, and the TinyUSB dependencies used by this project.
+
+The bundled TinyUSB is version 0.15, which builds with Pico SDK 1.5.1. Pico SDK 2.x is built for a newer TinyUSB and fails to build this project. With CMake 4.x, also set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment for both the configure and build steps, because the CMake files of the SDK 1.5.1 tools set a minimum version below 3.5.
+
+## Using the Device
+
+Insert the cartridge before connecting USB. The firmware reads the cartridge header, ROM size and save type once at power-up. Always unplug USB before removing or swapping a cartridge: hot-swapping is unsupported, and a swapped cartridge would be accessed with the ROM size and save type of the previous one.
+
+Status LED:
+
+- Fast blink (100 ms) before the drive appears: the cartridge header could not be read. USB is not started. The header is read again after each blink, and the drive appears once it reads correctly. If the blinking goes on, unplug, reseat or clean the cartridge, and try again.
+- 250 ms blink: not mounted by the host.
+- 1 s blink: mounted.
+- 2.5 s blink: USB suspended.
+
+Files on the drive:
+
+| File | Contents |
+| --- | --- |
+| `ROM.v64` | ROM in v64 (halfword-swapped) byte order |
+| `ROMF.z64` | ROM in z64 (big-endian) byte order |
+| `ROM.eep`, `ROMF.eeprom` | EEPROM save, if present |
+| `ROM.fla` | SRAM or FlashRAM save, if present, halfword-swapped |
+| `ROMF.ram` / `ROMF.flash` | SRAM / FlashRAM save, if present, big-endian |
+| `CartTest.txt` | Cartridge test report |
+
+### Writing saves
+
+Save files can be written back to the cartridge. Only the existing save files are writable, so the drive doesn't have any free space and copying any new file to it fails with a full-disk error.
+
+- Overwrite the existing save file in place with a file of the same size, for example `dd if=game.sra of=/Volumes/<drive>/ROMF.ram conv=notrunc`. `cp` onto the existing file also works; on macOS use `cp -X`, so that extended attributes are not written to a `._` file, for which the drive doesn't have any free space. File managers that copy to a temporary file first and then rename it fail with a full-disk error.
+- Do not delete or rename a save file. Writes to it fail until a file with the original name exists again.
+- A 2048-byte EEPROM save from an emulator can be written to a 4 Kbit EEPROM cart. Only the first 512 bytes are stored.
+- Eject the drive before unplugging it. The FlashRAM write-back starts 1 s after the last write, or immediately on eject, and the eject completes after it. After a failed FlashRAM write-back, the eject fails as well.
+- The host caches file contents. To check a written save, eject and reconnect the device, then read the file again.
 
 ## Buying a Finished Unit
 
