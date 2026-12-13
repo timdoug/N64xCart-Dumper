@@ -19,16 +19,12 @@
 #define N64_CIC_DCLK   (20)
 #define N64_CIC_DIO    (21)
 #define N64_COLD_RESET (22)
-#define N64_ALEL_INIT  (17)
-#define N64_ALEH_INIT  (28)
-#define N64_ALEL_PI    (16)
-#define N64_ALEH_PI    (17)
+#define N64_ALEL       (16)
+#define N64_ALEH       (17)
 
-
-#define N64_ALEL       ((gGpioRemap == false) ? N64_ALEL_INIT : N64_ALEL_PI)
-#define N64_ALEH       ((gGpioRemap == false) ? N64_ALEH_INIT : N64_ALEH_PI)
-
-extern bool gGpioRemap;
+// Connected to cart connector pin 44 (net ALEL_H_INT1) on hardware v2.1
+// and unconnected on v1.1. The firmware leaves it an input.
+#define N64_PIN44      (28)
 
 #define READ_LOW_DELAY_NS (133 / 4) // 133 = 1us 1us / 5 = ~300ns
 

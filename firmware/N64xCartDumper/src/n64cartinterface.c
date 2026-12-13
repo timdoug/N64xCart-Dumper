@@ -17,7 +17,12 @@
 #include "joybus.h"
 
 #define LATCH_DELAY_US 1
-#define LATCH_DELAY_NS (110 / 14)
+// Time each address half is driven before the ALE edge that latches it,
+// in cycles of the 125 MHz system clock (8 ns). The N64 holds ALE_H high
+// for at least 112 ns and lowers ALE_L 112 ns after ALE_H. Without an
+// explicit delay, the setup time depends on the code the compiler
+// generates, and was as short as 80 ns.
+#define ADDRESS_SETUP_CYCLES 20
 
 // Upper bounds for FlashRAM operations. On timeout the USB command fails,
 // so a removed cart or a bad contact cannot hang the firmware.
@@ -53,7 +58,6 @@ uint16_t gGameTitle[0x16];
 uint16_t gGameCode[6];
 uint32_t gChecksum;
 const char* gCICName;
-bool gGpioRemap = false;
 
 void set_ad_input() {
     for(uint32_t i = 0; i < 16; i++) {
@@ -139,6 +143,10 @@ void cartio_init()
         gpio_set_function(i, GPIO_FUNC_SIO);
     }
 
+    gpio_init(N64_PIN44);
+    gpio_set_dir(N64_PIN44, GPIO_IN);
+    gpio_set_pulls(N64_PIN44, false, false);
+
     gpio_init(N64_ALEH);
     gpio_set_dir(N64_ALEH, true);
     gpio_put(N64_ALEH, true);
@@ -180,19 +188,11 @@ void cartio_init()
     gpio_set_pulls(N64_CIC_DIO, true, false);
 
     // Read start address, assert that the retured value is something valid.
+    // The 300 ms delay keeps the timing of the earlier two-attempt probe,
+    // where the read with the correct ALE pins came after this delay.
+    sleep_ms(300);
     set_address(CART_ADDRESS_START);
     uint32_t read = (((uint32_t)read16()) << 16) | (read16());
-    if (read != 0x80371240) {
-        gGpioRemap = true;
-        // Force setup.
-        gpio_init(N64_ALEL);
-        gpio_set_dir(N64_ALEL, true);
-        gpio_put(N64_ALEL, false);
-        gpio_set_pulls(N64_ALEL, true, false);
-        sleep_ms(300);
-        set_address(CART_ADDRESS_START);
-        read = (((uint32_t)read16()) << 16) | (read16());
-    }
 
     assert(read == 0x80371240);
 
@@ -382,7 +382,7 @@ void set_address(uint32_t address) {
 
     gpio_put(N64_ALEL, true);
     // Leave the high 16 bits on the line for at least this long
-    busy_wait_at_least_cycles(LATCH_DELAY_NS); 
+    busy_wait_at_least_cycles(ADDRESS_SETUP_CYCLES);
     
     // Set aleH low to send the lower 16 bits
     gpio_put(N64_ALEH, false);
@@ -392,7 +392,7 @@ void set_address(uint32_t address) {
     gpio_put_masked(address_pin_mask, low16);
 
     // Leave the low 16 bits on the line for at least this long
-    busy_wait_at_least_cycles(LATCH_DELAY_NS);
+    busy_wait_at_least_cycles(ADDRESS_SETUP_CYCLES);
 
     // set aleL low to tell the cart we are done sending the address
     gpio_put(N64_ALEL, false);
