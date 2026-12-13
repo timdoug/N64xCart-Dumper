@@ -78,6 +78,8 @@ cmake --build .
 (optional) put pico in bootloader mode and copy the N64xCartDumper.uf2 to the attached drive.
 ```
 
+The default build is for hardware v2.1, which has the status LED on GPIO29. For the legacy v1.1 board, which has the LED on GPIO26, configure with `cmake -DN64XCART_LED_PIN=26 ..`.
+
 You will need a working Raspberry Pi Pico / RP2040 build environment, including the Pico SDK, CMake, a supported ARM GCC toolchain, and the TinyUSB dependencies used by this project.
 
 Note: the included `Makefile` appears to be inherited from an earlier TinyUSB example layout and may not match the current source file names. Prefer the CMake build unless you intentionally update the Makefile.

@@ -40,7 +40,9 @@ target_include_directories(${PROJECT} PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
 
-target_compile_definitions(${PROJECT} PUBLIC PICO_DEFAULT_LED_PIN=26)
+# Status LED: GPIO29 on hardware v2.1, GPIO26 on the legacy v1.1 board.
+set(N64XCART_LED_PIN 29 CACHE STRING "GPIO of the status LED: 29 for hardware v2.1, 26 for v1.1")
+target_compile_definitions(${PROJECT} PUBLIC PICO_DEFAULT_LED_PIN=${N64XCART_LED_PIN})
 
 
 
