@@ -386,6 +386,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                 }
             } else {
               uint16_t *p = (uint16_t *) buf;
+              memset(buf, 0, buf_size);
               if (lba < 8) {
                 for (uint32_t x = 0; x < 0x100; x += 1) {
                     p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[0x7..0x807] rom.n64
@@ -413,8 +414,6 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                 p[10] = 0xffff;              // Flipped FLA end
                 p[11] = 0xffff;              // Flipped EEPROM
                 p[12] = 0xffff;              // Cart test file.
-              } else {
-                memset(buf, 0, buf_size);
               }
             }
         } else {
