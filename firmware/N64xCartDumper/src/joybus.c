@@ -86,6 +86,46 @@ static uint32_t GetInputWithTimeout(void)
 
 pio_sm_config config;
 uint piooffset;
+
+// Sends a command of length bytes and reads response_length bytes into
+// response. The command is sent up to EEPROM_ATTEMPTS times in all, until
+// the first response byte arrives. Returns false if the first byte never
+// arrives or a later byte times out.
+static bool __time_critical_func(EepromCommand)(const uint8_t *command, int length, uint8_t *response, int response_length)
+{
+    uint32_t result[8];
+    int resultLen;
+    convertToPio(command, length, result, &resultLen);
+
+    uint32_t firstInput = 0xFFFFFFFF;
+    for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
+        // pio_sm_init() also clears the FIFOs of any late response.
+        pio_sm_set_enabled(pio, 0, false);
+        pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
+        pio_sm_set_enabled(pio, 0, true);
+
+        for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
+
+        firstInput = GetInputWithTimeout();
+    }
+
+    if (firstInput == 0xFFFFFFFF) {
+        return false;
+    }
+
+    response[0] = (uint8_t)firstInput;
+    for (int i = 1; i < response_length; i += 1) {
+        uint32_t input = GetInputWithTimeout();
+        if (input == 0xFFFFFFFF) {
+            return false;
+        }
+
+        response[i] = (uint8_t)input;
+    }
+
+    return true;
+}
+
 void __time_critical_func(InitEeprom)(uint dataPin)
 {
     gpio_init(dataPin);
@@ -108,40 +148,23 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     pio_sm_init(pio, 0, piooffset, &config);
     pio_sm_set_enabled(pio, 0, true);
 
-    // Send the info command
-    {
-        uint8_t probeResponse[1] = {0x00};
-        uint32_t result[8];
-        int resultLen;
-        convertToPio(probeResponse, 1, result, &resultLen);
-
-        pio_sm_set_enabled(pio, 0, false);
-        pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
-        pio_sm_set_enabled(pio, 0, true);
-
-        for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
-    }
-
-    // Check response
-    uint32_t buffer[3];
-    buffer[0] = GetInputWithTimeout();
-    if (buffer[0] == 0) {
-        buffer[1] = GetInputWithTimeout();
-        buffer[2] = GetInputWithTimeout();
-
-        // Determine the size of the EEPROM.
-        if (buffer[1] == 0x80) {
+    // Send the info command. The response is 0x00, then 0x80 for a 4 Kbit
+    // or 0xC0 for a 16 Kbit EEPROM, then a status byte. The command is
+    // retried, so a single missed response at power-up does not hide the
+    // EEPROM until the next power cycle.
+    ReadCount = 0;
+    gEepromSize = 0;
+    const uint8_t infoCommand[] = {0x00};
+    uint8_t info[3];
+    if (EepromCommand(infoCommand, sizeof(infoCommand), info, sizeof(info)) && (info[0] == 0)) {
+        if (info[1] == 0x80) {
             // 4K Eeprom.
             ReadCount = 64;
             gEepromSize = 512;
-        } else if (buffer[1] == 0xC0) {
+        } else if (info[1] == 0xC0) {
             // 16K Eeprom.
             ReadCount = 256;
             gEepromSize = 512 * 4;
-        } else {
-            // Unknown SI eeprom type.
-            ReadCount = 0;
-            gEepromSize = 0;
         }
     }
 }
@@ -154,38 +177,11 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
 
     // Read the eeprom.
     for (uint32_t ReadIndex = 0; ReadIndex < 64; ReadIndex += 1) {
-        // Construct the read command.
-        uint8_t probeResponse[] = {0x04, (uint8_t)(ReadIndex + offset)};
-        uint32_t result[8];
-        int resultLen;
-        convertToPio(probeResponse, 2, result, &resultLen);
-
-        uint32_t firstInput = 0xFFFFFFFF;
-        for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
-            // Send the command
-            pio_sm_set_enabled(pio, 0, false);
-            pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
-            pio_sm_set_enabled(pio, 0, true);
-
-            for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
-
-            firstInput = GetInputWithTimeout();
-        }
-
-        if (firstInput == 0xFFFFFFFF) {
+        const uint8_t readCommand[] = {0x04, (uint8_t)(ReadIndex + offset)};
+        if (!EepromCommand(readCommand, sizeof(readCommand), &buffer[ReadIndex * 8], 8)) {
             return false;
         }
 
-        // Read the incoming data from the cart.
-        buffer[(uint)ReadIndex * 8] = (uint8_t)firstInput;
-        for (int i = 1; i < 8; i += 1) {
-            uint32_t input = GetInputWithTimeout();
-            if (input == 0xFFFFFFFF) {
-                return false;
-            }
-
-            buffer[(uint)i + (uint)ReadIndex * 8] = (uint8_t)input;
-        }
         sleep_us(200);
     }
 
@@ -200,36 +196,17 @@ bool __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
 
     // Write the eeprom.
     for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
-        // Construct the write command.
-        uint8_t probeResponse[10] = {0x05, (uint8_t)(WriteIndex + offset)};
+        uint8_t writeCommand[10] = {0x05, (uint8_t)(WriteIndex + offset)};
         for (uint i = 0; i < 8; i += 1) {
-            probeResponse[i + 2] = buffer[i + (WriteIndex * 8)];
+            writeCommand[i + 2] = buffer[i + (WriteIndex * 8)];
         }
 
-        uint32_t result[10];
-        int resultLen;
-        convertToPio(probeResponse, 10, result, &resultLen);
-
-        uint32_t firstInput = 0xFFFFFFFF;
-        for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
-            // Send the command
-            pio_sm_set_enabled(pio, 0, false);
-            pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
-            pio_sm_set_enabled(pio, 0, true);
-
-            for (int i = 0; i < resultLen; i++) pio_sm_put_blocking(pio, 0, result[i]);
-
-            firstInput = GetInputWithTimeout();
-        }
-
-        if (firstInput == 0xFFFFFFFF) {
+        uint8_t status;
+        if (!EepromCommand(writeCommand, sizeof(writeCommand), &status, 1)) {
             return false;
         }
 
-        // Read the incoming data from the cart.
-        uint8_t response[2];
-        response[0] = (uint8_t)firstInput;
-        if (response[0] != 0) {
+        if (status != 0) {
             sleep_ms(10);
         }
 
