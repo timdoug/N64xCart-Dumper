@@ -248,8 +248,25 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
       // load disk storage
     }else
     {
-      // unload disk storage
+      // unload disk storage, once any cached FlashRAM data is on the
+      // cart. After a failed write-back the eject fails, the medium
+      // stays present, and the next eject or SYNCHRONIZE CACHE writes the
+      // cached sector back again. The host may already have unmounted
+      // the volume before the eject command.
+      if (!FlashRamFlush()) {
+        tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+        return false;
+      }
+
       ejected = true;
+    }
+  } else if (!start) {
+    // A stop without an eject, such as before the host powers the drive
+    // down, also completes only once any cached FlashRAM data is on the
+    // cart.
+    if (!FlashRamFlush()) {
+      tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+      return false;
     }
   }
 
@@ -584,7 +601,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       // Also support Dezaemon's banked SRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
-                        FlashRamRead512B(address, (uint16_t*)buf, true);
+                        if (!FlashRamRead512B(address, (uint16_t*)buf, true)) {
+                          return -1;
+                        }
                       } else {
                         SRAMRead512B(address, (uint16_t*)buf, true);
                       }
@@ -617,7 +636,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       // Also support Dezaemon's banked SRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
-                        FlashRamRead512B(address, (uint16_t*)buf, false);
+                        if (!FlashRamRead512B(address, (uint16_t*)buf, false)) {
+                          return -1;
+                        }
                       } else {
                         SRAMRead512B(address, (uint16_t*)buf, false);
                       }
@@ -746,6 +767,15 @@ int32_t tud_msc_scsi_cb (uint8_t lun, uint8_t const scsi_cmd[16], void* buffer, 
 
   switch (scsi_cmd[0])
   {
+    case 0x35: // SYNCHRONIZE CACHE (10)
+      if (FlashRamFlush()) {
+        resplen = 0;
+      } else {
+        tud_msc_set_sense(lun, SCSI_SENSE_MEDIUM_ERROR, 0x0C, 0x00);
+        resplen = -1;
+      }
+    break;
+
     default:
       // Set Sense = Invalid Command Operation
       tud_msc_set_sense(lun, SCSI_SENSE_ILLEGAL_REQUEST, 0x20, 0x00);

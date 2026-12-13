@@ -44,7 +44,18 @@ uint16_t read16();
 void write32(uint32_t value);
 void write16(uint16_t value);
 bool FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip);
-void FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip);
+
+// Returns false if repeated reads of a page do not match.
+bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip);
+
+// Writes any cached FlashRAM sector back to the cart. Returns false if the
+// write-back fails. After a failure, the sector stays cached, reads of the
+// save return the cached data, and the next call writes it back again.
+bool FlashRamFlush(void);
+
+// Background work for the main loop: writes back a partly written FlashRAM
+// sector once the host has stopped writing for a moment.
+void cartio_task(void);
 void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
 void SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);
 

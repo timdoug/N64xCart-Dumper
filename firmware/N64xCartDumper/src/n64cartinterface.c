@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <string.h>
 #include "pico/stdlib.h"
 #include "n64cartinterface.h"
 #include "joybus.h"
@@ -453,105 +454,360 @@ static bool FlashRamWaitReady(uint32_t timeout_us)
     return false;
 }
 
-static bool FlashRamEraseBlock128B(uint32_t offset)
+// FlashRAM is erased and programmed in 128-byte pages. The erase command
+// carries a page number, but on real FlashRAM chips the erase may clear the
+// whole 16 KB sector (128 pages) that holds the page. Host writes are
+// therefore merged into a RAM copy of one sector, and FlashRamFlush()
+// writes that sector back. The write-back is correct for either erase size.
+#define FLASHRAM_PAGE_SIZE        128u
+#define FLASHRAM_PAGE_HALFWORDS   (FLASHRAM_PAGE_SIZE / 2u)
+#define FLASHRAM_SECTOR_SIZE      (16u * 1024u)
+#define FLASHRAM_PAGES_PER_SECTOR (FLASHRAM_SECTOR_SIZE / FLASHRAM_PAGE_SIZE)
+#define FLASHRAM_SECTOR_COUNT     8u
+#define FLASHRAM_NO_SECTOR        0xFFFFFFFFu
+
+// Time after the last host write before a partly written sector is
+// written back by cartio_task().
+#define FLASHRAM_IDLE_FLUSH_US    (1000u * 1000u)
+
+// Number of times a page read is repeated until two reads in a row match.
+#define FLASHRAM_READ_ATTEMPTS    4u
+
+// Cached sector, in the order the halfwords appear on the cart bus.
+static uint16_t gFlashSector[FLASHRAM_SECTOR_SIZE / 2u];
+static uint32_t gFlashSectorNumber = FLASHRAM_NO_SECTOR;
+static bool gFlashSectorDirty = false;
+static uint32_t gFlashLastWriteUs = 0;
+
+// Set for each page of the cached sector written by the host. The other
+// pages hold the data read from the cart.
+static bool gFlashPageWritten[FLASHRAM_PAGES_PER_SECTOR];
+
+// Set when a write-back fails. Every later FlashRAM write then fails, so
+// that the host reports an error instead of a lost save, until a flush
+// from an eject or a SYNCHRONIZE CACHE writes the sector back.
+// cartio_task() does not retry the write-back.
+static bool gFlashFailed = false;
+
+static void FlashRamCommand(uint32_t command)
 {
-    // Set erase address.
-    set_address(0x08000000 + 0x10000);
-    write32(0x4B000000 | offset);
+    set_address(SRAM_ADDRESS_START + 0x10000);
+    write32(command);
+}
 
-    // Execute the erase
-    set_address(0x08000000 + 0x10000);
-    write32(0x78000000);
+static void FlashRamReadPage(uint32_t offset, uint16_t *dst)
+{
+    FlashRamCommand(0xF0000000);
 
-    // Wait for the erase to complete
-    set_address(0x08000000 + 0x10000);
-    write32(0xD2000000);
+    // Flash type 0x1E halves the read address.
+    if (gFlashType == 0x1E) {
+        set_address(SRAM_ADDRESS_START + (offset >> 1));
+    } else {
+        set_address(SRAM_ADDRESS_START + offset);
+    }
 
+    for (uint32_t i = 0; i < FLASHRAM_PAGE_HALFWORDS; i += 1) {
+        dst[i] = read16();
+    }
+}
+
+// Reads a page until two reads in a row match. Returns false if they
+// differ FLASHRAM_READ_ATTEMPTS times.
+static bool FlashRamReadPageChecked(uint32_t offset, uint16_t *dst)
+{
+    uint16_t check[FLASHRAM_PAGE_HALFWORDS];
+
+    FlashRamReadPage(offset, dst);
+    for (uint32_t attempt = 0; attempt < FLASHRAM_READ_ATTEMPTS; attempt += 1) {
+        FlashRamReadPage(offset, check);
+        if (memcmp(check, dst, FLASHRAM_PAGE_SIZE) == 0) {
+            return true;
+        }
+
+        memcpy(dst, check, FLASHRAM_PAGE_SIZE);
+    }
+
+    return false;
+}
+
+static bool FlashRamErasePage(uint32_t page)
+{
+    FlashRamCommand(0x4B000000 | page); // Set erase address.
+    FlashRamCommand(0x78000000);        // Erase mode.
+    FlashRamCommand(0xD2000000);        // Execute.
     return FlashRamWaitReady(FLASHRAM_ERASE_TIMEOUT_US);
+}
+
+static bool FlashRamProgramPage(uint32_t page, const uint16_t *src)
+{
+    FlashRamCommand(0xB4000000); // Write mode.
+
+    // Fill the page buffer.
+    set_address(SRAM_ADDRESS_START);
+    for (uint32_t i = 0; i < FLASHRAM_PAGE_HALFWORDS; i += 1) {
+        write16(src[i]);
+        busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
+    }
+
+    FlashRamCommand(0xA5000000 | page); // Set write address.
+    FlashRamCommand(0xD2000000);        // Execute.
+    return FlashRamWaitReady(FLASHRAM_PROGRAM_TIMEOUT_US);
+}
+
+// Time the status is polled again after an erase or program times out.
+#define FLASHRAM_RECHECK_US (1000u * 1000u)
+
+// Polls the status once more after a timeout, at most once per
+// write-back. Returns true if the cart is ready.
+static bool FlashRamRecheck(bool *rechecked)
+{
+    if (*rechecked) {
+        return false;
+    }
+
+    *rechecked = true;
+    return FlashRamWaitReady(FLASHRAM_RECHECK_US);
+}
+
+// Writes the cached sector back.
+//
+// A sector-sized erase blanks the pages the host did not write, and the
+// program pass writes them back from the cache. A wrong read while the
+// sector was loaded would then be programmed into the cart. Before
+// anything is erased, every page the host did not write is therefore read
+// again and compared with the cache. The cached copy and the new read come
+// from separate reads, each repeated until two reads matched, so on a
+// mismatch the page is read a third time. If that read matches the cached
+// copy, the new read is taken as wrong, and the page counts as unchanged.
+// Otherwise the write-back fails without changing the cart. If the third
+// read matches the new read, that data replaces the cached copy, so that
+// reads of the save return the data on the cart. The next write-back
+// compares the pages again.
+//
+// A page written by the host is erased first when the cached copy of the
+// page sets a bit that is 0 in the flash. The program pass compares each
+// page written by the host again, or every page after an erase, and each
+// programmed page is read back to verify it.
+//
+// After the first erase, a failed read or a failed check no longer ends
+// the write-back: an erase may have blanked the whole sector, and the
+// cache holds the only copy of the other pages. Every page is therefore
+// still programmed, and the failure is returned at the end. A page that
+// cannot be read is programmed without the comparison. Programming only
+// clears bits, and the read-back checks the result. Without an erase, the
+// pages the host did not write still match the cart and are skipped, and
+// a failed read ends the write-back. *erased is set if an erase command
+// was sent.
+//
+// An erase or program that times out may still have finished, with only
+// the status read lost, and ending the write-back after an erase loses
+// the rest of the sector. After the first timeout, the status is
+// therefore polled once more for FLASHRAM_RECHECK_US, and the write-back
+// goes on if the cart responds. A second timeout, or no response to the
+// recheck, ends the write-back. A cart that stops responding then costs
+// at most one timeout and the recheck, instead of a timeout for every
+// page.
+static bool FlashRamWriteBackSector(bool *erased_out)
+{
+    uint16_t page[FLASHRAM_PAGE_HALFWORDS];
+    uint32_t first_page = gFlashSectorNumber * FLASHRAM_PAGES_PER_SECTOR;
+    bool erased = false;
+    bool rechecked = false;
+    bool ok = true;
+    *erased_out = false;
+
+    bool unchanged = true;
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        uint16_t *cached = &gFlashSector[p * FLASHRAM_PAGE_HALFWORDS];
+        if (gFlashPageWritten[p]) {
+            continue;
+        }
+
+        if (!FlashRamReadPageChecked((first_page + p) * FLASHRAM_PAGE_SIZE, page)) {
+            return false;
+        }
+
+        if (memcmp(page, cached, FLASHRAM_PAGE_SIZE) == 0) {
+            continue;
+        }
+
+        uint16_t again[FLASHRAM_PAGE_HALFWORDS];
+        if (!FlashRamReadPageChecked((first_page + p) * FLASHRAM_PAGE_SIZE, again)) {
+            return false;
+        }
+
+        if (memcmp(again, cached, FLASHRAM_PAGE_SIZE) == 0) {
+            continue;
+        }
+
+        if (memcmp(again, page, FLASHRAM_PAGE_SIZE) == 0) {
+            memcpy(cached, page, FLASHRAM_PAGE_SIZE);
+        }
+
+        unchanged = false;
+    }
+
+    if (!unchanged) {
+        return false;
+    }
+
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        const uint16_t *cached = &gFlashSector[p * FLASHRAM_PAGE_HALFWORDS];
+        if (!gFlashPageWritten[p]) {
+            continue;
+        }
+
+        // After an erase, a page that cannot be read is erased too. The
+        // cache holds every page of the sector, so the erase is safe.
+        bool erase;
+        if (FlashRamReadPageChecked((first_page + p) * FLASHRAM_PAGE_SIZE, page)) {
+            erase = false;
+            for (uint32_t i = 0; (i < FLASHRAM_PAGE_HALFWORDS) && !erase; i += 1) {
+                erase = (cached[i] & page[i]) != cached[i];
+            }
+        } else if (erased) {
+            erase = true;
+        } else {
+            return false;
+        }
+
+        if (erase) {
+            // A timed-out erase may have erased the sector too.
+            erased = true;
+            *erased_out = true;
+            if (!FlashRamErasePage(first_page + p) && !FlashRamRecheck(&rechecked)) {
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        const uint16_t *cached = &gFlashSector[p * FLASHRAM_PAGE_HALFWORDS];
+        uint32_t offset = (first_page + p) * FLASHRAM_PAGE_SIZE;
+        if (!erased && !gFlashPageWritten[p]) {
+            continue;
+        }
+
+        bool readable = FlashRamReadPageChecked(offset, page);
+        if (readable && (memcmp(page, cached, FLASHRAM_PAGE_SIZE) == 0)) {
+            continue;
+        }
+
+        if (!readable && !erased) {
+            return false;
+        }
+
+        if (!FlashRamProgramPage(first_page + p, cached) && !FlashRamRecheck(&rechecked)) {
+            return false;
+        }
+
+        if (!FlashRamReadPageChecked(offset, page) ||
+            (memcmp(page, cached, FLASHRAM_PAGE_SIZE) != 0)) {
+            ok = false;
+        }
+    }
+
+    return ok;
+}
+
+// After a failure, the sector stays cached and dirty, so that reads of the
+// save file return the data the host wrote, and a later flush from an
+// eject or a SYNCHRONIZE CACHE writes it back again. If an erase was sent,
+// the cart may hold any mix of old, blank and new pages, and every page of
+// the cache is then marked as written by the host, so that the next
+// write-back rewrites the whole sector from the cache.
+bool FlashRamFlush(void)
+{
+    if (!gFlashSectorDirty) {
+        return true;
+    }
+
+    bool erased;
+    if (!FlashRamWriteBackSector(&erased)) {
+        gFlashFailed = true;
+        if (erased) {
+            for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+                gFlashPageWritten[p] = true;
+            }
+        }
+
+        return false;
+    }
+
+    // The whole cached sector now matches the cart, so the next write-back
+    // checks every page again except the ones written after this point.
+    gFlashFailed = false;
+    gFlashSectorDirty = false;
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        gFlashPageWritten[p] = false;
+    }
+
+    return true;
+}
+
+static bool FlashRamSelectSector(uint32_t sector)
+{
+    if (sector == gFlashSectorNumber) {
+        return true;
+    }
+
+    if (!FlashRamFlush()) {
+        return false;
+    }
+
+    gFlashSectorNumber = FLASHRAM_NO_SECTOR;
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        if (!FlashRamReadPageChecked((sector * FLASHRAM_SECTOR_SIZE) + (p * FLASHRAM_PAGE_SIZE),
+                                     &gFlashSector[p * FLASHRAM_PAGE_HALFWORDS])) {
+            return false;
+        }
+
+        gFlashPageWritten[p] = false;
+    }
+
+    gFlashSectorNumber = sector;
+    return true;
 }
 
 bool FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
 {
-    // FLashtype 0x1E devides the set read address by 2x.
-    for (uint8_t x = 0; x < 4; x += 1) {
-        uint32_t offset = address + (x * 128);
+    if (gFlashFailed) {
+        return false;
+    }
 
-        // Check if an erase needs to happen, erase is slow so skipping it is better.
-        bool EraseNeeded = false;
-        bool WriteNeeded = false;
-        set_address(0x08000000 + 0x10000);
-        write32(0xF0000000);
-        if (gFlashType == 0x1E) {
-            set_address(0x08000000 + (offset / 2));
-        } else {
-            set_address(0x08000000 + offset);
-        }
+    uint32_t sector = address / FLASHRAM_SECTOR_SIZE;
+    if ((sector >= FLASHRAM_SECTOR_COUNT) || !FlashRamSelectSector(sector)) {
+        return false;
+    }
 
-        for (uint i = 0; i < 128; i += 2) {
-            readarr[0] = ((uint32_t)read16()) & 0xFFFF;
-            uint32_t temp[3];
-            temp[0] = buffer[i + (x * 128)];
-            temp[1] = buffer[i + (x * 128) + 1];
-            temp[2] = temp[0] | temp[1] << 8;
+    uint32_t sector_offset = address % FLASHRAM_SECTOR_SIZE;
+    uint16_t *dst = &gFlashSector[sector_offset / 2u];
+    for (uint32_t i = 0; i < 256; i += 1) {
+        uint16_t value = (uint16_t)(buffer[i * 2] | (buffer[i * 2 + 1] << 8));
+        dst[i] = (flip != false) ? flip16(value) : value;
+    }
 
-            if (flip != false) {
-                temp[2] = flip16((uint16_t)temp[2]);
-            }
+    for (uint32_t p = 0; p < (512u / FLASHRAM_PAGE_SIZE); p += 1) {
+        gFlashPageWritten[(sector_offset / FLASHRAM_PAGE_SIZE) + p] = true;
+    }
 
-            temp[2] &= 0xFFFF;
-            if ((temp[2] & readarr[0]) != temp[2]) {
-                EraseNeeded = true;
-                WriteNeeded = true;
-                break;
-            }
+    gFlashSectorDirty = true;
+    gFlashLastWriteUs = time_us_32();
 
-            if (temp[2] != readarr[0]) {
-                WriteNeeded = true;
-            }
-        }
-
-        if (EraseNeeded != false) {
-            if (!FlashRamEraseBlock128B(offset / 128)) {
-                return false;
-            }
-        } else if (WriteNeeded == false) {
-            continue;
-        }
-
-        // Set write mode
-        set_address(0x08000000 + 0x10000);
-        write32(0xB4000000);
-
-        // Fill write buffer
-        set_address(0x08000000);
-        for (uint8_t i = 0; i < 128; i += 2) {
-            uint32_t temp[3];
-            temp[0] = buffer[i + (x * 128)];
-            temp[1] = buffer[i + (x * 128) + 1];
-            temp[2] = temp[0] | temp[1] << 8;
-            
-            if (flip != false) {
-                temp[2] = flip16((uint16_t)temp[2]);
-            }
-
-            write16((uint16_t)temp[2]);
-            busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
-        }
-
-        // Set write address
-        set_address(0x08000000 + 0x10000);
-        write32(0xA5000000 | (offset / 128));
-
-        // Execute write.
-        set_address(0x08000000 + 0x10000);
-        write32(0xD2000000);
-
-        if (!FlashRamWaitReady(FLASHRAM_PROGRAM_TIMEOUT_US)) {
-            return false;
-        }
+    // A write that fills the end of a sector usually ends a sequential write
+    // of that sector, so write the sector back now.
+    if (((address + 512u) % FLASHRAM_SECTOR_SIZE) == 0) {
+        return FlashRamFlush();
     }
 
     return true;
+}
+
+void cartio_task(void)
+{
+    if (gFlashSectorDirty && !gFlashFailed && ((time_us_32() - gFlashLastWriteUs) > FLASHRAM_IDLE_FLUSH_US)) {
+        (void)FlashRamFlush();
+    }
 }
 
 void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)
@@ -588,25 +844,29 @@ void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)
     }
 }
 
-void FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip)
+bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip)
 {
-    set_address(0x08000000 + 0x10000);
-    write32(0xF0000000);
+    uint32_t sector = address / FLASHRAM_SECTOR_SIZE;
     for (uint32_t x = 0; x < 4; x += 1) {
-        if (gFlashType == 0x1E) {
-            set_address(0x08000000 + ((address + x * 128) >> 1));
-        } else {
-            set_address(0x08000000 + (address + x * 128));
+        uint32_t offset = address + (x * FLASHRAM_PAGE_SIZE);
+        uint16_t *dst = &buffer[x * FLASHRAM_PAGE_HALFWORDS];
+
+        // Pages of the cached sector come from the cache, which holds
+        // writes not yet written back.
+        if (sector == gFlashSectorNumber) {
+            memcpy(dst, &gFlashSector[(offset % FLASHRAM_SECTOR_SIZE) / 2u], FLASHRAM_PAGE_SIZE);
+        } else if (!FlashRamReadPageChecked(offset, dst)) {
+            return false;
         }
 
-        for (uint32_t i = 0; i < 128; i += 2) {
-            if (flip == false) {
-                buffer[(i / 2) + (x * 64)] = read16();
-            } else {
-                buffer[(i / 2) + (x * 64)] = flip16(read16());
+        if (flip != false) {
+            for (uint32_t i = 0; i < FLASHRAM_PAGE_HALFWORDS; i += 1) {
+                dst[i] = flip16(dst[i]);
             }
         }
     }
+
+    return true;
 }
 
 void SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip)

@@ -45,6 +45,7 @@ int main(void)
   while (1)
   {
     tud_task(); // tinyusb device task
+    cartio_task();
     led_blinking_task();
 
     cdc_task();
