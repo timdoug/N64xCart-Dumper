@@ -363,6 +363,70 @@ static bool eeprom_write_sector(uint32_t cluster_offset, uint8_t *buf)
     return WriteEepromData(address / 8, buf);
 }
 
+// Number of data clusters in the volume. FAT entries 2 to
+// DATA_CLUSTER_COUNT + 1 describe them.
+#define DATA_CLUSTER_COUNT ((VOLUME_SECTOR_COUNT - 1u - (SECTORS_PER_FAT * FAT_COUNT) - ROOT_DIRECTORY_SECTORS) >> CLUSTER_SHIFT)
+
+#define FAT_BAD_CLUSTER 0xFFF7u
+#define FAT_END_OF_CHAIN 0xFFFFu
+
+// Returns FAT entry n. Each file is one chain of consecutive clusters at
+// the start of a fixed region, as long as the file. Every other cluster,
+// including the rest of each ROM region and the regions of save files that
+// are not listed for this cart, is marked bad, so the volume has no free
+// space.
+// Writes that would go to free space, such as a new file or a temporary
+// copy, then fail with a full disk on the host instead of being dropped.
+static uint16_t fat_entry(uint32_t n)
+{
+    if (n == 0) {
+        return 0xff00u | MEDIA_TYPE;
+    }
+
+    if (n == 1) {
+        return FAT_END_OF_CHAIN;
+    }
+
+    if (n >= DATA_CLUSTER_COUNT + 2u) {
+        return 0;
+    }
+
+    bool save_ram = (gSRAMPresent != false) || (gFramPresent != false);
+    uint32_t eeprom_clusters = (gEepromSize != 0) ? 1u : 0u;
+    uint32_t save_ram_clusters = save_ram ? (FLASHRAM_SIZE / CLUSTER_SIZE) : 0u;
+    uint32_t rom_clusters = gRomSize / CLUSTER_SIZE;
+    const struct {
+        uint32_t start;
+        uint32_t region;
+        uint32_t count;
+    } files[] = {
+        { EEPROM_CLUSTER_START,       EEPROM_SIZE / CLUSTER_SIZE,   eeprom_clusters },
+        { FLASHRAM_CLUSTER_START,     FLASHRAM_SIZE / CLUSTER_SIZE, save_ram_clusters },
+        { N64ROM_CLUSTER_START,       N64ROM_SIZE / CLUSTER_SIZE,   rom_clusters },
+        { Z64ROM_CLUSTER_START,       N64ROM_SIZE / CLUSTER_SIZE,   rom_clusters },
+        { FLASHRAMFLIP_CLUSTER_START, FLASHRAM_SIZE / CLUSTER_SIZE, save_ram_clusters },
+        { EEPROMFLIP_CLUSTER_START,   EEPROM_SIZE / CLUSTER_SIZE,   eeprom_clusters },
+        { CARTTEST_CLUSTER_START,     1,                            1 },
+    };
+
+    uint32_t cluster = n - 2u;
+    for (uint32_t i = 0; i < (sizeof(files) / sizeof(files[0])); i += 1) {
+        if ((cluster >= files[i].start) && (cluster < files[i].start + files[i].region)) {
+            if (cluster >= files[i].start + files[i].count) {
+                return FAT_BAD_CLUSTER;
+            }
+
+            if (cluster == files[i].start + files[i].count - 1u) {
+                return FAT_END_OF_CHAIN;
+            }
+
+            return (uint16_t)(n + 1u);
+        }
+    }
+
+    return FAT_BAD_CLUSTER;
+}
+
 #define min(x, y) (x < y ? x : y)
 static volatile uint32_t lock = 0;
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf, uint32_t buf_size)
@@ -421,50 +485,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
         if (lba < SECTORS_PER_FAT * FAT_COUNT) {
             // mirror
             while (lba >= SECTORS_PER_FAT) lba -= SECTORS_PER_FAT;
-            if (!lba) {
-                memset(buf, 0x00, buf_size);
-                uint16_t *p = (uint16_t *) buf;
-                p[0] = 0xff00u | MEDIA_TYPE;
-                p[1] = 0xffff;
-                p[2] = 0xffff; // cluster2 rom.eep 
-                p[3] = 0x0004; // cluster[3..6] rom.fla
-                p[4] = 0x0005; // cluster[3..6] rom.fla
-                p[5] = 0x0006; // cluster[3..6] rom.fla
-                p[6] = 0xFFFF; // cluster[3..6] rom.fla
-                for (uint32_t x = 7; x < 0x100; x += 1) {
-                   p[x] = (uint16_t)(x + 1); //cluster[7..807] rom.n64
-                }
-            } else {
-              uint16_t *p = (uint16_t *) buf;
-              memset(buf, 0, buf_size);
-              if (lba < 8) {
-                for (uint32_t x = 0; x < 0x100; x += 1) {
-                    p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[0x7..0x807] rom.n64
-                }
-              } else if (lba == 8) {
-                for (uint32_t x = 0; x < 0x6; x += 1) {
-                    p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[7..807] rom.n64
-                }
-                p[6] = 0xffff;
-                for (uint32_t x = 7; x < 0x100; x += 1) {
-                    p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[808..1008] rom.z64
-                }
-              } else if (lba < 16) {
-                for (uint32_t x = 0; x < 0x100; x += 1) {
-                    p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[808..1008] rom.z64
-                }
-              } else if (lba == 16) {
-                for (uint32_t x = 0; x < 0x06; x += 1) {
-                    p[x] = (uint16_t)((lba * 0x100) + x + 1); //cluster[808..1008] rom.z64
-                }
-                p[6] = 0xffff;
-                p[7] = (uint16_t)(0x0008 + (lba * 0x100)); // Flipped FLA.
-                p[8] = (uint16_t)(0x0009 + (lba * 0x100));
-                p[9] = (uint16_t)(0x000A + (lba * 0x100));
-                p[10] = 0xffff;              // Flipped FLA end
-                p[11] = 0xffff;              // Flipped EEPROM
-                p[12] = 0xffff;              // Cart test file.
-              }
+            uint16_t *p = (uint16_t *) buf;
+            for (uint32_t x = 0; x < (SECTOR_SIZE / 2u); x += 1) {
+                p[x] = fat_entry((lba * (SECTOR_SIZE / 2u)) + x);
             }
         } else {
             lba -= SECTORS_PER_FAT * FAT_COUNT;
@@ -702,8 +725,10 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                 uint cluster_offset = lba - (cluster << CLUSTER_SHIFT);
                 {
                   // Lookup cluster by entry
+                  // Only the save files are writable. Writes to the ROM
+                  // files, the report and the bad clusters fail.
                   if (cluster == CARTTEST_CLUSTER_START) {
-                        return 512; // Not writable.
+                        return -1;
                   } else if (cluster == EEPROMFLIP_CLUSTER_START) {
                       if (!eeprom_write_sector(cluster_offset, buffer)) {
                         return -1;
@@ -718,14 +743,16 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                           return -1;
                         }
 
-                      } else {
+                      } else if (gSRAMPresent != 0) {
                         address += 0x08000000;
                         SRAMWrite512B(address, buffer, true);
+                      } else {
+                        return -1;
                       }
                   } else if (cluster >= Z64ROM_CLUSTER_START) {
-                      return 512; // Read only. 
+                      return -1;
                   } else if (cluster >= N64ROM_CLUSTER_START) {
-                      return 512; // Read only.
+                      return -1;
                   } else if ((cluster >= FLASHRAM_CLUSTER_START) && ((cluster < (FLASHRAM_CLUSTER_START + 4)))) {
                       // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
                       // TODO: support Dezaemon's banked SRAM.
@@ -734,9 +761,11 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                         if (!FlashRamWrite512B(address, buffer, false)) {
                           return -1;
                         }
-                      } else {
+                      } else if (gSRAMPresent != 0) {
                         address += 0x08000000;
                         SRAMWrite512B(address, buffer, false);
+                      } else {
+                        return -1;
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
