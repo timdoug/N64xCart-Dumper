@@ -60,9 +60,34 @@ extern uint32_t readarr[32768];
 extern uint32_t gFramPresent;
 extern uint32_t gSRAMPresent;
 
+// Set if the first 4 bytes of SRAM were written back after the FlashRAM
+// probe at power-up and did not read back.
+extern bool gSRAMRestoreFailed;
+
+// Set if the cart returned the FlashRAM ID with a flash type outside the
+// known types. The cart is then listed without a save file.
+extern bool gFlashUnknown;
+
+// Set if the first 4 bytes of SRAM read differently each time at
+// power-up, or read as an undriven bus while the rest of the save address
+// space reads as data. The FlashRAM probe is then skipped, and the cart is
+// listed without a save RAM file.
+extern bool gSaveRamUnstable;
+
+// Set if the two words read after the FlashRAM probe differ each time.
+// The save type is then unknown, the cart is listed without a save RAM
+// file, and gSRAMRestoreFailed is set if the original bytes did not read
+// back after the restore.
+extern bool gProbeUnstable;
+
 // Set if the EEPROM answered the info command at power-up but the first
 // read failed. The EEPROM files are then not listed.
 extern bool gEepromReadFailed;
+
+// The first 4 bytes of SRAM before the FlashRAM probe, valid unless
+// gSaveRamUnstable is set. They are printed in the cart report after a
+// failed restore, so that they can be written back by hand.
+extern uint32_t gSaveHead;
 extern uint8_t gFlashType;
 extern uint32_t gCICType;
 extern uint16_t gGameTitle[0x16];

@@ -549,7 +549,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     assert(cluster_offset == (FLASHRAM_CLUSTER_START + 2));
                     size = 128 * 1024;
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
-                      init_dir_entry(++entries, "ROM     FLA", "ROM.fla", cluster_offset, save_ram_size(), 0); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
+                      // After a failed restore of the bytes changed by the
+                      // FlashRAM probe, the SRAM save files are read-only.
+                      init_dir_entry(++entries, "ROM     FLA", "ROM.fla", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
                       entries++;
                     }
 
@@ -570,9 +572,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     assert(cluster_offset == (FLASHRAMFLIP_CLUSTER_START + 2));
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
                       if (gFramPresent != false) {
-                        init_dir_entry(++entries, "ROMF    FLA", "ROMF.flash", cluster_offset, save_ram_size(), 0); // Same as N64 just byteflipped, fla for Ares emulator support.
+                        init_dir_entry(++entries, "ROMF    FLA", "ROMF.flash", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // Same as N64 just byteflipped, fla for Ares emulator support.
                       } else {
-                        init_dir_entry(++entries, "ROMF    RAM", "ROMF.ram", cluster_offset, save_ram_size(), 0); // Same as N64 just byteflipped, ram for Ares emulator support.
+                        init_dir_entry(++entries, "ROMF    RAM", "ROMF.ram", cluster_offset, save_ram_size(), gSRAMRestoreFailed ? ATTR_READONLY : 0); // Same as N64 just byteflipped, ram for Ares emulator support.
                       }
                       entries++;
                     }
@@ -625,6 +627,28 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         } else if (gCICType == CIC_TYPE_NTSC) {
                           CICString = NTSC;
                         }
+                        // After a failed restore, the original first
+                        // 4 bytes are shown so that they can be written
+                        // back by hand.
+                        char SramBuf[64];
+                        const char* SramString = (gSRAMPresent != 0) ? OK : NotPresent;
+                        if (gSaveRamUnstable) {
+                          SramString = "Error, unstable reads, probe skipped, not listed";
+                        } else if (gSRAMRestoreFailed) {
+                          snprintf(SramBuf, sizeof(SramBuf), "Error, bytes 0-3 not restored, were %08lX, %s",
+                                   (unsigned long)gSaveHead, gProbeUnstable ? "not listed" : "read-only");
+                          SramString = SramBuf;
+                        } else if (gProbeUnstable) {
+                          SramString = "Error, probe result unstable, not listed";
+                        }
+                        const char* FlashString = (gFramPresent != 0) ? OK : NotPresent;
+                        if (gSaveRamUnstable) {
+                          FlashString = "Not checked";
+                        } else if (gProbeUnstable) {
+                          FlashString = "Unknown, probe result unstable";
+                        } else if (gFlashUnknown) {
+                          FlashString = "Unknown type, not listed";
+                        }
 
                         // The title field is 20 bytes and may lack a
                         // terminating zero, so the precision limits it.
@@ -643,8 +667,8 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         "    RomVersion - %02X\n",
                         N64XCART_VERSION,
                         EepString,
-                        (gSRAMPresent != 0) ? OK : NotPresent,
-                        (gFramPresent != 0) ? OK : NotPresent, gFlashType,
+                        SramString,
+                        FlashString, gFlashType,
                         CICString,
                         gCICName,
                         (gRomSize / (1024 * 1024)),

@@ -56,7 +56,12 @@ static char gpio_is_output = 0;
 uint32_t gRomSize = 64 * 1024 * 1024;
 uint32_t gFramPresent = 0;
 uint32_t gSRAMPresent = 1;
+bool gSRAMRestoreFailed = false;
+bool gFlashUnknown = false;
+bool gSaveRamUnstable = false;
+bool gProbeUnstable = false;
 bool gEepromReadFailed = false;
+uint32_t gSaveHead = 0;
 uint8_t gFlashType = 0;
 uint32_t gCICType = 0xFF;
 uint16_t gGameTitle[0x16];
@@ -209,6 +214,105 @@ static uint32_t DetectRomSize(void)
     return 64u << 20;
 }
 
+// Number of attempts to read the first 4 bytes of SRAM, and to write them
+// back after the FlashRAM probe.
+#define SRAM_RESTORE_ATTEMPTS 4u
+
+enum save_head {
+    SAVE_HEAD_DATA,      // read as data
+    SAVE_HEAD_OPEN_BUS,  // read as an undriven bus
+    SAVE_HEAD_UNSTABLE,  // read differently each time
+};
+
+// Reads the first 6 bytes of the save address space in a burst, then the
+// halfword at offset 2 again with its own address. A read of an undriven
+// bus returns the low 16 bits of the address set before the read, so an
+// undriven bus gives 0x0000 for the whole burst and 0x0002 for the
+// separate read. On an SRAM, the separate read returns the second
+// halfword of the burst, so save data of 0x00000000 reads 0x0000 the
+// second time. A FlashRAM of type 0x1E is in read array mode at power-up
+// and addressed in halfwords, so the separate read returns the third
+// halfword of the burst. Any other result is contradictory, for example a
+// burst read while the contact was lost, and gives SAVE_HEAD_UNSTABLE.
+static enum save_head ReadSaveHeadOnce(uint32_t *head)
+{
+    set_address(SRAM_ADDRESS_START);
+    *head = (((uint32_t)read16()) << 16) | (read16());
+    uint16_t third = read16();
+    set_address(SRAM_ADDRESS_START + 2);
+    uint16_t separate = read16();
+    if ((*head == 0) && (third == 0) && (separate == 0x0002)) {
+        return SAVE_HEAD_OPEN_BUS;
+    }
+
+    if (((uint16_t)*head == separate) || (third == separate)) {
+        return SAVE_HEAD_DATA;
+    }
+
+    return SAVE_HEAD_UNSTABLE;
+}
+
+// Reads the first 4 bytes of SRAM until two reads in a row give the same
+// data or the same undriven bus result.
+static enum save_head ReadSaveHead(uint32_t *head)
+{
+    enum save_head state = ReadSaveHeadOnce(head);
+    for (uint32_t attempt = 0; attempt < SRAM_RESTORE_ATTEMPTS; attempt += 1) {
+        uint32_t check;
+        enum save_head check_state = ReadSaveHeadOnce(&check);
+        if ((check_state != SAVE_HEAD_UNSTABLE) && (check_state == state) && (check == *head)) {
+            return state;
+        }
+
+        state = check_state;
+        *head = check;
+    }
+
+    return SAVE_HEAD_UNSTABLE;
+}
+
+// Reads the two words at the start of the save address space, the
+// FlashRAM ID after the status command, until two reads in a row match.
+// Returns false if they differ SRAM_RESTORE_ATTEMPTS times.
+static bool ReadProbeWords(uint32_t words[2])
+{
+    uint32_t check[2];
+    for (uint32_t attempt = 0; attempt <= SRAM_RESTORE_ATTEMPTS; attempt += 1) {
+        set_address(SRAM_ADDRESS_START);
+        check[0] = (((uint32_t)read16()) << 16) | (read16());
+        check[1] = (((uint32_t)read16()) << 16) | (read16());
+        if ((attempt != 0) && (check[0] == words[0]) && (check[1] == words[1])) {
+            return true;
+        }
+
+        words[0] = check[0];
+        words[1] = check[1];
+    }
+
+    return false;
+}
+
+// Writes the first 4 bytes of SRAM back after the FlashRAM probe, until
+// they read back. Returns false if they never do.
+static bool RestoreSaveHead(uint32_t head)
+{
+    for (uint32_t attempt = 0; attempt < SRAM_RESTORE_ATTEMPTS; attempt += 1) {
+        // Twice for the same reason as in SRAMWrite512B.
+        for (uint32_t i = 0; i < 2; i += 1) {
+            set_address(SRAM_ADDRESS_START);
+            busy_wait_at_least_cycles(READ_LOW_DELAY_NS * 2);
+            write32(head);
+        }
+
+        uint32_t check;
+        if ((ReadSaveHead(&check) == SAVE_HEAD_DATA) && (check == head)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 void cartio_init()
 {
     // Setup the LED pin
@@ -309,28 +413,70 @@ void cartio_init()
 
     gRomSize = DetectRomSize();
 
-    // Check for FRAM presence. This write is okay on every cart
-    // because it will always be outside of the 32K SRAM space and the 512 write space of an FRAM chip.
-    // For banked SRAM the 32K are split to address spaces above 0x1'0000, so the write is safe too.
-    set_address(SRAM_ADDRESS_START + 0x10000);
-    write32(0xE1000000);
-
-    set_address(SRAM_ADDRESS_START);
-    readarr[0] = (((uint32_t)read16()) << 16) | (read16());
-    readarr[1] = (((uint32_t)read16()) << 16) | (read16());
-    gFlashType = (readarr[1] & 0xFF);
-    if ((readarr[0] == 0x11118001) && 
-        (    (gFlashType == 0x1E)
-          || (gFlashType == 0x1D)
-          || (gFlashType == 0xF1)
-          || (gFlashType == 0x8E)
-          || (gFlashType == 0x84)
-        )
-        ) {
-
+    // Check for FRAM presence by writing the FlashRAM status command to
+    // 0x0801'0000. That address is past the 32K of a standard SRAM, but an
+    // SRAM cart that decodes only the low address bits maps it onto the
+    // first 4 bytes of the save. Those bytes are saved here and written
+    // back below unless the probe found a FlashRAM.
+    //
+    // Without a stable read of those bytes, a changed save could not be
+    // restored, so the probe is skipped. The save type is then unknown,
+    // and the cart is listed without a save RAM file.
+    //
+    // The probe is also skipped if the bytes read as an undriven bus. A
+    // FlashRAM is in read array mode after power-up and drives the bus
+    // with its data, and the original bytes of an SRAM that did not
+    // answer would be unknown. The open bus check below tells a cart
+    // without save RAM from one that answers later.
+    uint32_t SaveHead;
+    enum save_head SaveHeadState = ReadSaveHead(&SaveHead);
+    gSaveHead = SaveHead;
+    if (SaveHeadState == SAVE_HEAD_UNSTABLE) {
+        gSaveRamUnstable = true;
+        gSRAMPresent = false;
+    } else if (SaveHeadState == SAVE_HEAD_DATA) {
         set_address(SRAM_ADDRESS_START + 0x10000);
-        write32(0xF0000000);
-        gFramPresent = true;
+        write32(0xE1000000);
+
+        // A single bad bit in these words could hide a FlashRAM or skip the
+        // restore on an SRAM cart, so they are read until two reads match.
+        bool ProbeKnown = ReadProbeWords(readarr);
+        gFlashType = (readarr[1] & 0xFF);
+        if (!ProbeKnown) {
+            // The save type is unknown, and the cart is listed without a
+            // save RAM file. The probe may have landed in SRAM, so the
+            // original bytes are written back. A FlashRAM stores data only
+            // after the write mode command, so the write leaves it as is,
+            // and the restore cannot be verified on it.
+            gProbeUnstable = true;
+            gSRAMPresent = false;
+            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead);
+        } else if ((readarr[0] == 0x11118001) &&
+            (    (gFlashType == 0x1E)
+              || (gFlashType == 0x1D)
+              || (gFlashType == 0xF1)
+              || (gFlashType == 0x8E)
+              || (gFlashType == 0x84)
+            )
+            ) {
+
+            set_address(SRAM_ADDRESS_START + 0x10000);
+            write32(0xF0000000);
+            gFramPresent = true;
+        } else if (readarr[0] == 0x11118001) {
+            // A FlashRAM of a type without known commands. The status words
+            // would otherwise be listed as an SRAM save.
+            gFlashUnknown = true;
+            gSRAMPresent = false;
+        } else {
+            // All or part of the probe write may have landed in SRAM, so the
+            // original bytes are written back. A read of offset 0 after the
+            // probe does not show whether it did: if the contact drops
+            // after the probe write, the read returns the undriven bus
+            // value 0x00000000, the same as save data of 0x00000000. The
+            // save is read-only if the original bytes do not read back.
+            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead);
+        }
     }
 
 
@@ -350,6 +496,13 @@ void cartio_init()
     }
 
     if (IsOpenBus != false) {
+        gSRAMPresent = false;
+    } else if (SaveHeadState == SAVE_HEAD_OPEN_BUS) {
+        // The first 4 bytes read as an undriven bus, but the save address
+        // space now reads as data, so the probe was skipped on a cart with
+        // a save. The save type is then unknown, and the cart is listed
+        // without a save RAM file.
+        gSaveRamUnstable = true;
         gSRAMPresent = false;
     }
 
