@@ -588,14 +588,16 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                           CICString = NTSC;
                         }
 
-                        sprintf(buf,
+                        // The title field is 20 bytes and may lack a
+                        // terminating zero, so the precision limits it.
+                        snprintf(buf, SECTOR_SIZE,
                         "\nCart tester report:\n\n"
                         "    EEPROM     - %s\n"
                         "    SRAM       - %s\n"
                         "    FlashRam   - %s (%02X)\n"
                         "    CIC        - %s %s\n"
                         "    Romsize    - %luMB\n"
-                        "    RomName    - %s\n"
+                        "    RomName    - %.20s\n"
                         "    RomID      - %04X %c%c\n"
                         "    CartType   - %c\n"
                         "    RomRegion  - %c\n"
