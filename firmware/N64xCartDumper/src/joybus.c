@@ -15,6 +15,7 @@
 //0x05    Write EEPROM  N64 Cartridge    10	      1
 
 #include <stdlib.h>
+#include <string.h>
 #include "pico/stdlib.h"
 
 #include "pico/platform.h"
@@ -23,8 +24,14 @@
 #include "joybus.pio.h"
 #include "joybus.h"
 
-// Number of times each EEPROM command is sent before giving up.
+// Number of times each EEPROM command is sent before the command fails.
 #define EEPROM_ATTEMPTS 11
+
+// Number of times a block is written before the write fails, and the time
+// the bus is left idle after each write while the EEPROM stores the block.
+// The N64 programming manual gives about 15 ms for an EEPROM write.
+#define EEPROM_WRITE_ATTEMPTS 4
+#define EEPROM_WRITE_TIME_MS 15
 
 uint32_t ReadCount = 0;
 uint32_t gEepromSize = 0;
@@ -188,26 +195,117 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
     return true;
 }
 
+static bool __time_critical_func(ReadEepromBlock)(uint8_t block, uint8_t *data)
+{
+    const uint8_t readCommand[] = {0x04, block};
+    sleep_us(200);
+    return EepromCommand(readCommand, sizeof(readCommand), data, 8);
+}
+
+// Sends the write command for one 8-byte block and waits for the write
+// cycle. On the 16 Kbit EEPROM of a Yoshi's Story cart, a write also
+// rewrites the other block of the 16-byte row, which keeps its contents
+// only if it was the last block read before the write command; otherwise
+// its byte 0 becomes 0xFF. The other block is therefore read just before
+// the write command. Returns false if a command fails or the reply is
+// 0x80 (busy).
+static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *data)
+{
+    const uint8_t otherCommand[] = {0x04, (uint8_t)(block ^ 1u)};
+    uint8_t other[8];
+    uint8_t writeCommand[10] = {0x05, block};
+    memcpy(&writeCommand[2], data, 8);
+
+    sleep_us(200);
+    if (!EepromCommand(otherCommand, sizeof(otherCommand), other, sizeof(other))) {
+        return false;
+    }
+
+    sleep_us(200);
+    uint8_t status;
+    if (!EepromCommand(writeCommand, sizeof(writeCommand), &status, 1)) {
+        return false;
+    }
+
+    sleep_ms(EEPROM_WRITE_TIME_MS);
+    return status == 0;
+}
+
+// Writes one 8-byte block and reads it back after the write cycle. A block
+// that already holds the data is not written again. The write is repeated
+// until the block reads back correctly and the other block of the row
+// still holds its contents from before the first write. If a write changed
+// the other block, its original contents are written back before the next
+// write of this block. Each of the two blocks is written at most
+// EEPROM_WRITE_ATTEMPTS times, so that a failed write of this block does
+// not use up the writes that restore the other block.
+static bool __time_critical_func(WriteEepromBlock)(uint8_t block, const uint8_t *data)
+{
+    uint8_t readback[8];
+    uint8_t other[8];
+    uint8_t otherAfter[8];
+    if (!ReadEepromBlock(block, readback)) {
+        return false;
+    }
+
+    if (memcmp(readback, data, sizeof(readback)) == 0) {
+        return true;
+    }
+
+    if (!ReadEepromBlock(block ^ 1u, other)) {
+        return false;
+    }
+
+    bool blockCorrect = false;
+    bool otherCorrect = true;
+    uint32_t blockWrites = 0;
+    uint32_t otherWrites = 0;
+    while (true) {
+        // SendEepromWrite() reads the block that is not written just before
+        // the write command, so a write of one block keeps the data of the
+        // other.
+        bool sent;
+        if (!otherCorrect) {
+            if (otherWrites == EEPROM_WRITE_ATTEMPTS) {
+                return false;
+            }
+
+            otherWrites += 1;
+            sent = SendEepromWrite(block ^ 1u, other);
+        } else {
+            if (blockWrites == EEPROM_WRITE_ATTEMPTS) {
+                return false;
+            }
+
+            blockWrites += 1;
+            sent = SendEepromWrite(block, data);
+        }
+
+        if (!sent) {
+            continue;
+        }
+
+        // A read that fails counts as a mismatch, so that a timeout does
+        // not end the write before a changed other block is restored.
+        otherCorrect = ReadEepromBlock(block ^ 1u, otherAfter) &&
+                       (memcmp(otherAfter, other, sizeof(other)) == 0);
+        blockCorrect = ReadEepromBlock(block, readback) &&
+                       (memcmp(readback, data, sizeof(readback)) == 0);
+        if (blockCorrect && otherCorrect) {
+            return true;
+        }
+    }
+}
+
 bool __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
 {
     if (gEepromSize == 0) {
         return false;
     }
 
-    // Write the eeprom.
     for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
-        uint8_t writeCommand[10] = {0x05, (uint8_t)(WriteIndex + offset)};
-        for (uint i = 0; i < 8; i += 1) {
-            writeCommand[i + 2] = buffer[i + (WriteIndex * 8)];
-        }
-
-        uint8_t status;
-        if (!EepromCommand(writeCommand, sizeof(writeCommand), &status, 1)) {
+        if (!WriteEepromBlock((uint8_t)(WriteIndex + offset), &buffer[WriteIndex * 8])) {
             return false;
-        }
-
-        if (status != 0) {
-            sleep_ms(10);
         }
 
         sleep_us(200);
