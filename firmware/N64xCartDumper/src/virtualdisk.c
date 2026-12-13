@@ -313,6 +313,32 @@ uint32_t msc_get_serial_number32() {
     return boot_device_state.serial_number32;
 }
 
+// The EEPROM files occupy a whole 32 KB cluster, but the EEPROM holds only
+// gEepromSize bytes (512 or 2048, a whole number of sectors). Each sector
+// past that size reads as zeros, and writes to it are dropped, so that
+// the 8-bit EEPROM block number never wraps onto real save data. This also
+// allows a 2048-byte emulator save to be copied onto a 4 Kbit cart.
+static void eeprom_read_sector(uint32_t cluster_offset, uint8_t *buf)
+{
+    uint32_t address = cluster_offset * SECTOR_SIZE;
+    if (address >= gEepromSize) {
+        memset(buf, 0, SECTOR_SIZE);
+        return;
+    }
+
+    ReadEepromData(address / 8, buf);
+}
+
+static void eeprom_write_sector(uint32_t cluster_offset, uint8_t *buf)
+{
+    uint32_t address = cluster_offset * SECTOR_SIZE;
+    if (address >= gEepromSize) {
+        return;
+    }
+
+    WriteEepromData(address / 8, buf);
+}
+
 #define min(x, y) (x < y ? x : y)
 static volatile uint32_t lock = 0;
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf, uint32_t buf_size)
@@ -541,8 +567,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         memset(buf, 0, SECTOR_SIZE);
                       }
                   } else if (cluster == EEPROMFLIP_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (EEPROMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      ReadEepromData(address / 8, buf);
+                      eeprom_read_sector(cluster_offset, buf);
                   } else if (cluster >= FLASHRAMFLIP_CLUSTER_START) {
                       // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
                       // Also support Dezaemon's banked SRAM.
@@ -587,8 +612,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (EEPROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      ReadEepromData(address / 8, buf);
+                      eeprom_read_sector(cluster_offset, buf);
                   }
                 }
             }
@@ -647,8 +671,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                   if (cluster == CARTTEST_CLUSTER_START) {
                         return 512; // Not writable.
                   } else if (cluster == EEPROMFLIP_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (EEPROMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      WriteEepromData(address / 8, buffer);
+                      eeprom_write_sector(cluster_offset, buffer);
                   } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + 4)) {
                       // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
                       // Also support Dezaemon's banked SRAM.
@@ -677,8 +700,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (EEPROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      WriteEepromData(address / 8, buffer);
+                      eeprom_write_sector(cluster_offset, buffer);
                   }
                 }
             }
