@@ -82,8 +82,6 @@ The default build is for hardware v2.1, which has the status LED on GPIO29. For 
 
 You will need a working Raspberry Pi Pico / RP2040 build environment, including the Pico SDK, CMake, a supported ARM GCC toolchain, and the TinyUSB dependencies used by this project.
 
-Note: the included `Makefile` appears to be inherited from an earlier TinyUSB example layout and may not match the current source file names. Prefer the CMake build unless you intentionally update the Makefile.
-
 ## Buying a Finished Unit
 
 I also sell assembled N64xCart Dumper units on AliExpress. Units sold through the product link below use the latest v2.1 hardware. Buying one helps support the time spent on PCB layout, testing, assembly, enclosure design, and continued project maintenance.
