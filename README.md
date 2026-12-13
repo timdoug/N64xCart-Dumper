@@ -134,7 +134,7 @@ This repository also contains code and design work derived from third-party proj
 
 - `DrmDmp64_mass`: https://github.com/nopjne/drmdmp64_mass
 - DreamDumper64: https://github.com/khill25/Dreamdumper
-- TinyUSB license file included at `firmware/N64xCartDumper/external/tinyusb/LICENSE`
+- TinyUSB (MIT license), built from the copy bundled with the Pico SDK: https://github.com/hathach/tinyusb. `src/usb_descriptors.c` and `src/tusb_config.h` are derived from TinyUSB examples and keep the TinyUSB license header.
 
 Source files inherited from `DrmDmp64_mass` include their original copyright notices and headers. Third-party components remain the property of their respective copyright holders and are governed by their respective terms.
 
