@@ -191,13 +191,18 @@ void cartio_init()
     // The 300 ms delay keeps the timing of the earlier two-attempt probe,
     // where the read with the correct ALE pins came after this delay.
     sleep_ms(300);
-    set_address(CART_ADDRESS_START);
-    uint32_t read = (((uint32_t)read16()) << 16) | (read16());
+    // Without a valid header, blink the LED quickly and read the header
+    // again after each blink, so that the device still starts after a
+    // single bad read. USB is not started until the header reads
+    // correctly, so the device does not enumerate before that.
+    uint32_t read;
+    while (true) {
+        set_address(CART_ADDRESS_START);
+        read = (((uint32_t)read16()) << 16) | (read16());
+        if (read == 0x80371240) {
+            break;
+        }
 
-    assert(read == 0x80371240);
-
-    // Hang is coudn't header.
-    while(read != 0x80371240) {
         gpio_put(PICO_DEFAULT_LED_PIN, true);
         sleep_ms(100);
         gpio_put(PICO_DEFAULT_LED_PIN, false);
