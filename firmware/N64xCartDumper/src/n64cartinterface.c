@@ -115,6 +115,100 @@ uint32_t si_crc32(const uint8_t *data, size_t size) {
   return c ^ 0xFFFFFFFF;
 }
 
+// Number of halfwords compared when checking whether ROM data repeats.
+#define ROM_MIRROR_CHECK_HALFWORDS 32
+
+static void ReadRomHalfwords(uint32_t offset, uint16_t *buffer)
+{
+    set_address(CART_ADDRESS_START + offset);
+    for (uint32_t i = 0; i < ROM_MIRROR_CHECK_HALFWORDS; i += 1) {
+        buffer[i] = read16();
+    }
+}
+
+// Number of places compared in the 4 MB after offset and base, evenly
+// spaced.
+#define ROM_MIRROR_CHECK_SAMPLES 64u
+#define ROM_MIRROR_CHECK_STRIDE  ((4u << 20) / ROM_MIRROR_CHECK_SAMPLES)
+
+// Returns true if the 4 MB of ROM data at offset is a repeat of the data
+// at base. A mirror repeats the whole 4 MB, while two equal blocks in
+// different parts of a ROM are usually far shorter, so blocks spread over
+// the 4 MB are compared. Padding, either one halfword throughout or a
+// longer repeating pattern, gives the same data in every block, so data
+// with all blocks equal does not count as a repeat. A padded ROM is then
+// dumped in full.
+static bool RomDataRepeats(uint32_t offset, uint32_t base)
+{
+    uint16_t first[ROM_MIRROR_CHECK_HALFWORDS];
+    uint16_t base_data[ROM_MIRROR_CHECK_HALFWORDS];
+    uint16_t data[ROM_MIRROR_CHECK_HALFWORDS];
+    bool padding = true;
+
+    for (uint32_t s = 0; s < ROM_MIRROR_CHECK_SAMPLES; s += 1) {
+        ReadRomHalfwords(base + (s * ROM_MIRROR_CHECK_STRIDE), base_data);
+        ReadRomHalfwords(offset + (s * ROM_MIRROR_CHECK_STRIDE), data);
+        if (memcmp(base_data, data, sizeof(data)) != 0) {
+            return false;
+        }
+
+        if (s == 0) {
+            memcpy(first, base_data, sizeof(first));
+        } else if (memcmp(first, base_data, sizeof(first)) != 0) {
+            padding = false;
+        }
+    }
+
+    return !padding;
+}
+
+// Returns true if the bus is not driven at offset. Reads of an undriven
+// bus give the low 16 bits of the address.
+static bool RomOpenBus(uint32_t offset)
+{
+    for (uint32_t y = 0; y < 256; y += 1) {
+        set_address(CART_ADDRESS_START + offset + (y * 2));
+        uint32_t OpenBusValue = (uint16_t)(offset + (y * 2));
+        OpenBusValue = OpenBusValue | (OpenBusValue << 16);
+        uint32_t readcheck = (((uint32_t)read16()) << 16) | (read16());
+        if (readcheck != OpenBusValue) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Returns the ROM size, a multiple of 4 MB up to 64 MB.
+//
+// A ROM is a set of chips with power-of-two sizes, largest first, and the
+// address space past the end repeats either the whole ROM or the last
+// chip. The last chip of a ROM of size x starts at x with the lowest set
+// bit cleared: a 40 MB ROM is a 32 MB chip and an 8 MB chip, so the data
+// at 40 MB repeats the data at 32 MB, and a 12 MB ROM repeats the data at
+// 8 MB from 12 MB on. For each 4 MB step x, the data at x is compared with
+// the start of the ROM and with the start of the last chip of an x-byte
+// ROM. An open bus at x also ends the ROM.
+static uint32_t DetectRomSize(void)
+{
+    for (uint32_t x = 4u << 20; x < (64u << 20); x += 4u << 20) {
+        if (RomDataRepeats(x, 0)) {
+            return x;
+        }
+
+        uint32_t last_chip = x & (x - 1u);
+        if ((last_chip != 0) && RomDataRepeats(x, last_chip)) {
+            return x;
+        }
+
+        if (RomOpenBus(x)) {
+            return x;
+        }
+    }
+
+    return 64u << 20;
+}
+
 void cartio_init()
 {
     // Setup the LED pin
@@ -200,10 +294,9 @@ void cartio_init()
     // again after each blink, so that the device still starts after a
     // single bad read. USB is not started until the header reads
     // correctly, so the device does not enumerate before that.
-    uint32_t read;
     while (true) {
         set_address(CART_ADDRESS_START);
-        read = (((uint32_t)read16()) << 16) | (read16());
+        uint32_t read = (((uint32_t)read16()) << 16) | (read16());
         if (read == 0x80371240) {
             break;
         }
@@ -214,34 +307,7 @@ void cartio_init()
         sleep_ms(100);
     }
 
-    for (uint32_t x = 4; x < 64; x += 4) {
-        // Check if the data at 16MB is a repeat of start.
-        set_address(CART_ADDRESS_START + (x * 1024 * 1024));
-        uint32_t readcheck = (((uint32_t)read16()) << 16) | (read16());
-        // Check if the data at x is a repeat of start.
-        if (read == readcheck) {
-            gRomSize = x * 1024 * 1024;
-            break;
-        }
-
-        // Check for an open bus. This means no hw is responding to the set address.
-        bool IsOpenBus = true;
-        for (uint32_t y = 0; y < 256; y += 1) {
-            set_address(CART_ADDRESS_START + (x * 1024 * 1024) + (y * 2));
-            uint32_t OpenBusValue = (uint16_t)(x * 1024 * 1024) + (y * 2);
-            OpenBusValue = OpenBusValue | (OpenBusValue << 16);
-            readcheck = (((uint32_t)read16()) << 16) | (read16());
-            if (readcheck != OpenBusValue) {
-                IsOpenBus = false;
-                break;
-            }
-        }
-
-        if (IsOpenBus != false) {
-            gRomSize = x * 1024 * 1024;
-            break;
-        }
-    }
+    gRomSize = DetectRomSize();
 
     // Check for FRAM presence. This write is okay on every cart
     // because it will always be outside of the 32K SRAM space and the 512 write space of an FRAM chip.
