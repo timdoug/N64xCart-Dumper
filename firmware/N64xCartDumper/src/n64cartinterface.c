@@ -33,14 +33,19 @@
 #define SRAM_ADDRESS_START (0x08000000)
 uint32_t readarr[32768];
 
-#define CRC_NUS_5101 0x587BD543 // ??
+// CRC-32 of the IPL3 (ROM offsets 0x40-0xFFF). The CRC_NUS_* values are
+// over the halfword-swapped bytes that read16() stores; the comments give
+// the same CRCs over big-endian (z64) bytes. The CRC_Z64_* values are over
+// big-endian bytes only, and CRC_Z64_5101 covers only ROM offsets
+// 0x40-0xBFF.
 #define CRC_NUS_6101 0x9AF30466 //0x6170A4A1
-#define CRC_NUS_7102 0x009E9EA3 // ??
 #define CRC_NUS_6102 0x6D089C64 //0x90BB6CB5
 #define CRC_NUS_6103 0x211BA9FB //0x0B050EE0
 #define CRC_NUS_6105 0x520D9ABB //0x98BC2C86
 #define CRC_NUS_6106 0x266C376C //0xACC8580A
-#define CRC_NUS_8303 0x0E018159 // ??
+#define CRC_Z64_5101 0x587BD543
+#define CRC_Z64_7102 0x009E9EA3
+#define CRC_Z64_5167 0x0E018159 // 64DD conversion hacks
 #define CRC_iQue_1 0xCD19FEF1
 #define CRC_iQue_2 0xB98CED9A
 #define CRC_iQue_3 0xE71C2766
@@ -359,16 +364,39 @@ void cartio_init()
         gCICName = "6106";
     break;
 
-    case CRC_NUS_8303:
-        gCICName = "8303";
-    break;
-
     case CRC_NUS_7101:
         gCICName = "7101";
     break;
 
     default:
         gCICName = "Unknown";
+    }
+
+    // A 7101 cart carries the IPL3 of the 6102 and gives the 6102 CRC, so
+    // the source of CRC_NUS_7101 is unknown. If it is the CRC of the 7102
+    // IPL3 over swapped bytes, a 7102 cart matches it, so the CRCs over
+    // big-endian bytes are computed after a match of CRC_NUS_7101 as well.
+    if ((strcmp(gCICName, "Unknown") == 0) || (crc == CRC_NUS_7101)) {
+        for (uint i = 0; i < (0xFC0 / 2); i += 1) {
+            buffer[i] = flip16(buffer[i]);
+        }
+
+        if (si_crc32((uint8_t*)buffer, 0xBC0) == CRC_Z64_5101) {
+            gCICName = "5101";
+        }
+
+        switch (si_crc32((uint8_t*)buffer, sizeof(buffer))) {
+        case CRC_Z64_7102:
+            gCICName = "7102";
+        break;
+
+        case CRC_Z64_5167:
+            gCICName = "5167";
+        break;
+
+        default:
+        break;
+        }
     }
 
 }
