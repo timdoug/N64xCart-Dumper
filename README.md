@@ -90,6 +90,7 @@ Build options, passed to the first `cmake` command:
 - `-DN64XCART_LED_PIN=26` builds for the legacy v1.1 board, which has the status LED on GPIO26. The default, 29, is for hardware v2.1.
 - `-DN64XCART_USB_VID=0x....` and `-DN64XCART_USB_PID=0x....` set the USB IDs. The default is the TinyUSB test VID 0xCafe.
 - The build type defaults to Debug, because the cartridge bus timing has only been tested with it.
+- `-DN64XCART_VERSION=...` sets the firmware version shown in `CartTest.txt`. The default is the output of `git describe --tags --always --dirty` when `cmake` runs, so rerun `cmake` after a commit to update it.
 
 ## Using the Device
 

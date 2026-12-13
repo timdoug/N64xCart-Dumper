@@ -164,6 +164,10 @@ static_assert(sizeof(boot_sector) == 0x40, "");
 
 #define MBR_OFFSET_SERIAL_NUMBER 0x1b8
 
+#ifndef N64XCART_VERSION
+#define N64XCART_VERSION "unknown"
+#endif
+
 struct dir_entry {
     uint8_t name[11];
     uint8_t attr;
@@ -626,6 +630,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         // terminating zero, so the precision limits it.
                         snprintf(buf, SECTOR_SIZE,
                         "\nCart tester report:\n\n"
+                        "    Firmware   - %s\n"
                         "    EEPROM     - %s\n"
                         "    SRAM       - %s\n"
                         "    FlashRam   - %s (%02X)\n"
@@ -636,6 +641,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         "    CartType   - %c\n"
                         "    RomRegion  - %c\n"
                         "    RomVersion - %02X\n",
+                        N64XCART_VERSION,
                         EepString,
                         (gSRAMPresent != 0) ? OK : NotPresent,
                         (gFramPresent != 0) ? OK : NotPresent, gFlashType,

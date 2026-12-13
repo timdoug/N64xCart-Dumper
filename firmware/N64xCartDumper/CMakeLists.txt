@@ -48,6 +48,26 @@ if(N64XCART_USB_PID)
   target_compile_definitions(N64xCartDumper PRIVATE USB_PID=${N64XCART_USB_PID})
 endif()
 
+# Firmware version for the cart report, from git describe at configure
+# time. Rerun cmake after a commit to update it.
+if(NOT DEFINED N64XCART_VERSION)
+  find_package(Git QUIET)
+  if(GIT_FOUND)
+    execute_process(
+      COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+      WORKING_DIRECTORY ${CMAKE_CURRENT_LIST_DIR}
+      OUTPUT_VARIABLE N64XCART_GIT_VERSION
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      ERROR_QUIET)
+  endif()
+  if(NOT N64XCART_GIT_VERSION)
+    set(N64XCART_GIT_VERSION "unknown")
+  endif()
+  set(N64XCART_VERSION "${N64XCART_GIT_VERSION}")
+endif()
+message(STATUS "N64xCartDumper version: ${N64XCART_VERSION}")
+target_compile_definitions(N64xCartDumper PRIVATE N64XCART_VERSION="${N64XCART_VERSION}")
+
 # Status LED: GPIO29 on hardware v2.1, GPIO26 on the legacy v1.1 board.
 # The TinyUSB board support library reads PICO_DEFAULT_LED_PIN too, so the
 # definition is public.
