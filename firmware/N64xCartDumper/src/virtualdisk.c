@@ -11,7 +11,7 @@
  *    However ROMF.Z64 (RomF stands for Rom Flipped) will also have ROMF.EEP and ROMF.FLA flipped the same way as the .Z64.
  */
 
-#include "bsp/board.h"
+#include "bsp/board_api.h"
 #include "tusb.h"
 #include "n64cartinterface.h"
 

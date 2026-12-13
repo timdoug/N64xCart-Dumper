@@ -1,66 +1,71 @@
-cmake_minimum_required(VERSION 3.17)
-set_property(GLOBAL PROPERTY USE_FOLDERS ON)
+cmake_minimum_required(VERSION 3.13)
 
-set(FAMILY rp2040)
-set(BOARD pico_sdk)
-set(CMAKE_BUILD_TYPE Debug)
-#set(CMAKE_CXX_FLAGS "-g -Wall -Wextra")
-
-include(${CMAKE_CURRENT_SOURCE_DIR}/external/tinyusb/hw/bsp/family_support.cmake)
-
-# gets PROJECT name for the example (e.g. <BOARD>-<DIR_NAME>)
-family_get_project_name(PROJECT N64xCartDumper)
-
-project(${PROJECT} C CXX ASM)
-
-# Checks this example is valid for the family and initializes the project
-family_initialize_project(${PROJECT} ${CMAKE_CURRENT_LIST_DIR})
-
-# Espressif has its own cmake build system
-if(FAMILY STREQUAL "espressif")
-  return()
+# The cart bus is bit-banged with cycle-counted delays, and the bus timing
+# has only been tested with the Debug build (-Og).
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Debug CACHE STRING "Build type" FORCE)
 endif()
 
-add_executable(${PROJECT})
+# Pull in the Pico SDK. Must come before project().
+include(${CMAKE_CURRENT_LIST_DIR}/pico_sdk_import.cmake)
 
-add_custom_command(OUTPUT ${CMAKE_CURRENT_LIST_DIR}/src/generated/joybus.pio.h
-        DEPENDS ${CMAKE_CURRENT_LIST_DIR}/src/joybus.pio
-        COMMAND pioasm/pioasm ${CMAKE_CURRENT_LIST_DIR}/src/joybus.pio ${CMAKE_CURRENT_LIST_DIR}/src/generated/joybus.pio.h
-        )
+if(PICO_SDK_VERSION_STRING VERSION_LESS "2.0.0")
+  message(FATAL_ERROR "Pico SDK 2.0.0 or later is required, found ${PICO_SDK_VERSION_STRING}")
+endif()
 
-target_sources(${PROJECT} PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/main.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/virtualdisk.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/usb_descriptors.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/n64cartinterface.c
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/joybus.c
+project(N64xCartDumper C CXX ASM)
+set(CMAKE_C_STANDARD 11)
+
+# TinyUSB enables debug logging in Debug builds. The log goes to stdio,
+# which is disabled below, so keep the logging off unless LOG is given.
+if(NOT DEFINED LOG)
+  set(LOG 0)
+endif()
+
+pico_sdk_init()
+
+add_executable(N64xCartDumper
+  src/main.c
+  src/virtualdisk.c
+  src/usb_descriptors.c
+  src/n64cartinterface.c
+  src/joybus.c
   )
 
-target_include_directories(${PROJECT} PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/src
+target_include_directories(N64xCartDumper PRIVATE
+  ${CMAKE_CURRENT_LIST_DIR}/src
   )
+
+target_compile_options(N64xCartDumper PRIVATE -Wall -Wextra)
 
 # USB IDs. Empty selects the TinyUSB test IDs; see usb_descriptors.c.
 set(N64XCART_USB_VID "" CACHE STRING "USB vendor ID, for example 0x1234")
 set(N64XCART_USB_PID "" CACHE STRING "USB product ID, for example 0x5678")
 if(N64XCART_USB_VID)
-  target_compile_definitions(${PROJECT} PUBLIC USB_VID=${N64XCART_USB_VID})
+  target_compile_definitions(N64xCartDumper PRIVATE USB_VID=${N64XCART_USB_VID})
 endif()
 if(N64XCART_USB_PID)
-  target_compile_definitions(${PROJECT} PUBLIC USB_PID=${N64XCART_USB_PID})
+  target_compile_definitions(N64xCartDumper PRIVATE USB_PID=${N64XCART_USB_PID})
 endif()
 
 # Status LED: GPIO29 on hardware v2.1, GPIO26 on the legacy v1.1 board.
+# The TinyUSB board support library reads PICO_DEFAULT_LED_PIN too, so the
+# definition is public.
 set(N64XCART_LED_PIN 29 CACHE STRING "GPIO of the status LED: 29 for hardware v2.1, 26 for v1.1")
-target_compile_definitions(${PROJECT} PUBLIC PICO_DEFAULT_LED_PIN=${N64XCART_LED_PIN})
+target_compile_definitions(N64xCartDumper PUBLIC PICO_DEFAULT_LED_PIN=${N64XCART_LED_PIN})
 
+pico_generate_pio_header(N64xCartDumper ${CMAKE_CURRENT_LIST_DIR}/src/joybus.pio)
 
+target_link_libraries(N64xCartDumper PRIVATE
+  pico_stdlib
+  hardware_pio
+  tinyusb_device
+  tinyusb_board
+  )
 
-# Configure compilation flags and libraries for the example... see the corresponding function
-# in hw/bsp/FAMILY/family.cmake for details.
-family_configure_device_example(${PROJECT} noos)
+# GPIO0 and GPIO1, the default UART pins, are cart bus lines AD0 and AD1,
+# and USB is used for mass storage, so stdio is disabled on both.
+pico_enable_stdio_uart(N64xCartDumper 0)
+pico_enable_stdio_usb(N64xCartDumper 0)
 
-target_link_libraries(${PROJECT} PUBLIC hardware_pio pico_stdlib pico_platform)
-
-pico_add_extra_outputs(${PROJECT})
-pico_generate_pio_header(${PROJECT} ${CMAKE_CURRENT_LIST_DIR}/src/joybus.pio)
+pico_add_extra_outputs(N64xCartDumper)
