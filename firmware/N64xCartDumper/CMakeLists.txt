@@ -40,6 +40,16 @@ target_include_directories(${PROJECT} PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   )
 
+# USB IDs. Empty selects the TinyUSB test IDs; see usb_descriptors.c.
+set(N64XCART_USB_VID "" CACHE STRING "USB vendor ID, for example 0x1234")
+set(N64XCART_USB_PID "" CACHE STRING "USB product ID, for example 0x5678")
+if(N64XCART_USB_VID)
+  target_compile_definitions(${PROJECT} PUBLIC USB_VID=${N64XCART_USB_VID})
+endif()
+if(N64XCART_USB_PID)
+  target_compile_definitions(${PROJECT} PUBLIC USB_PID=${N64XCART_USB_PID})
+endif()
+
 # Status LED: GPIO29 on hardware v2.1, GPIO26 on the legacy v1.1 board.
 set(N64XCART_LED_PIN 29 CACHE STRING "GPIO of the status LED: 29 for hardware v2.1, 26 for v1.1")
 target_compile_definitions(${PROJECT} PUBLIC PICO_DEFAULT_LED_PIN=${N64XCART_LED_PIN})

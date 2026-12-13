@@ -31,11 +31,19 @@
  * Auto ProductID layout's Bitmap:
  *   [MSB]         HID | MSC | CDC          [LSB]
  */
+// The defaults are the TinyUSB test VID 0xCafe and a PID derived from the
+// enabled classes, shared by every TinyUSB example device. Distributed
+// units must use an assigned VID/PID, set at configure time with
+// -DN64XCART_USB_VID=0x.... -DN64XCART_USB_PID=0x.....
 #define _PID_MAP(itf, n)  ( (CFG_TUD_##itf) << (n) )
+#ifndef USB_PID
 #define USB_PID           (0x4000 | _PID_MAP(CDC, 0) | _PID_MAP(MSC, 1) | _PID_MAP(HID, 2) | \
                            _PID_MAP(MIDI, 3) | _PID_MAP(VENDOR, 4) )
+#endif
 
+#ifndef USB_VID
 #define USB_VID   0xCafe
+#endif
 #define USB_BCD   0x0200
 
 //--------------------------------------------------------------------+
