@@ -4,9 +4,10 @@
  * 
  * Virtual FAT16 disk construction.
  * Exposes the EEPROM, FlashRam, SRAM and catridge ROM as a file on a mass storage device.
- * Z64 are the byteflipped equivalents of the same data as the N64.
+ * Z64 are the byteflipped equivalents of the same data as the V64.
  * Filenames are separate to allow direct interaction with emulators and the savegames based on byteflipping modes.
- * ex When loading ROM.N64 the ROM.EEP will have an incorrect format for the emulator to work. 
+ * ROM.V64 holds the halfwords read from the bus unchanged, which is the v64 byte order.
+ * ex When loading ROM.V64 the ROM.EEP will have an incorrect format for the emulator to work. 
  *    However ROMF.Z64 (RomF stands for Rom Flipped) will also have ROMF.EEP and ROMF.FLA flipped the same way as the .Z64.
  */
 
@@ -518,7 +519,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     cluster_offset += size / CLUSTER_SIZE;
                     size = (64 * 1024 * 1024);
                     assert(cluster_offset == (N64ROM_CLUSTER_START + 2));
-                    init_dir_entry(++entries, "ROM     N64", "R\0O\0M\0.\0n\0""6\0""4\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", cluster_offset, gRomSize, ATTR_READONLY);
+                    init_dir_entry(++entries, "ROM     V64", "R\0O\0M\0.\0v\0""6\0""4\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", cluster_offset, gRomSize, ATTR_READONLY);
                     entries++;
 
                     cluster_offset += size / CLUSTER_SIZE;
