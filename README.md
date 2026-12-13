@@ -102,6 +102,8 @@ Status LED:
 - 250 ms blink: not mounted by the host.
 - 1 s blink: mounted.
 - 2.5 s blink: USB suspended.
+- Steady on while mounted: the host is writing, or cached FlashRAM data has not yet been written back to the cartridge. The write-back starts 1 s after the last write and can take a few seconds. Do not unplug until the blinking resumes.
+- Fast blink (100 ms) while mounted: a FlashRAM write-back failed, and every later FlashRAM write fails. The save on the cartridge may be incomplete. The failed sector is kept in RAM until USB is unplugged. Eject the drive to write it back again. If the eject fails, copy the save file off the drive, which returns the RAM copy of that sector, then unplug, reseat the cartridge and write the save again. macOS may unmount the volume before it sends the eject command, so after a failed eject the volume may have to be mounted again first, for example with `diskutil mount`.
 
 Files on the drive:
 

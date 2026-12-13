@@ -1053,6 +1053,16 @@ bool FlashRamWrite512B(uint32_t address, unsigned char *buffer, bool flip)
     return true;
 }
 
+bool FlashRamPending(void)
+{
+    return gFlashSectorDirty;
+}
+
+bool FlashRamFailed(void)
+{
+    return gFlashFailed;
+}
+
 void cartio_task(void)
 {
     if (gFlashSectorDirty && !gFlashFailed && ((time_us_32() - gFlashLastWriteUs) > FLASHRAM_IDLE_FLUSH_US)) {

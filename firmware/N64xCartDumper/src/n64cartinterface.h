@@ -49,6 +49,14 @@ bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip);
 // save return the cached data, and the next call writes it back again.
 bool FlashRamFlush(void);
 
+// Returns true while the cached FlashRAM sector holds data that has not
+// been written back to the cart.
+bool FlashRamPending(void);
+
+// Returns true after a FlashRAM write-back has failed. All later FlashRAM
+// writes fail until a FlashRamFlush() call succeeds.
+bool FlashRamFailed(void);
+
 // Background work for the main loop: writes back a partly written FlashRAM
 // sector once the host has stopped writing for a moment.
 void cartio_task(void);

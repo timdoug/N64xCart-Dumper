@@ -14,6 +14,7 @@
 #include "bsp/board_api.h"
 #include "tusb.h"
 #include "n64cartinterface.h"
+#include "status_led.h"
 #include <ctype.h>
 
 #if CFG_TUD_MSC
@@ -987,6 +988,8 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                           FlashString = "Unknown, probe result unstable";
                         } else if (gFlashUnknown) {
                           FlashString = "Unknown type, not listed";
+                        } else if (FlashRamFailed()) {
+                          FlashString = "Write failed, eject to retry";
                         }
 
                         // The title field is 20 bytes and may lack a
@@ -1099,6 +1102,8 @@ bool tud_msc_is_writable_cb (uint8_t lun)
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t* buffer, uint32_t bufsize)
 {
   (void) lun;
+
+  status_led_write_activity();
 
   // out of ramdisk
   if ( lba >= DISK_BLOCK_NUM ) return -1;
