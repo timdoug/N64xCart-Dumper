@@ -153,6 +153,7 @@ static_assert(sizeof(boot_sector) == 0x40, "");
 #define EEPROM_SIZE (32 * 1024)
 #define EEPROM_CLUSTER_START 0
 #define FLASHRAM_SIZE (128 * 1024)
+#define SRAM_SIZE (32 * 1024)
 #define FLASHRAM_CLUSTER_START (EEPROM_CLUSTER_START + (EEPROM_SIZE / CLUSTER_SIZE))
 #define N64ROM_SIZE (64 * 1024 * 1024)
 #define N64ROM_CLUSTER_START (FLASHRAM_CLUSTER_START + (FLASHRAM_SIZE / CLUSTER_SIZE))
@@ -380,6 +381,23 @@ static bool eeprom_write_sector(uint32_t cluster_offset, uint8_t *buf)
     return WriteEepromData(address / 8, buf);
 }
 
+// Size of the SRAM or FlashRAM save files. The save RAM regions of the
+// volume are FLASHRAM_SIZE bytes long, and an SRAM save uses only the first
+// 32 KB. Dezaemon 3D has 96 KB of banked SRAM, of which only the first
+// 32 KB is listed.
+static uint32_t save_ram_size(void)
+{
+    if (gFramPresent != false) {
+        return FLASHRAM_SIZE;
+    }
+
+    if (gSRAMPresent != false) {
+        return SRAM_SIZE;
+    }
+
+    return 0;
+}
+
 // Number of data clusters in the volume. FAT entries 2 to
 // DATA_CLUSTER_COUNT + 1 describe them.
 #define DATA_CLUSTER_COUNT ((VOLUME_SECTOR_COUNT - 1u - (SECTORS_PER_FAT * FAT_COUNT) - ROOT_DIRECTORY_SECTORS) >> CLUSTER_SHIFT)
@@ -408,9 +426,8 @@ static uint16_t fat_entry(uint32_t n)
         return 0;
     }
 
-    bool save_ram = (gSRAMPresent != false) || (gFramPresent != false);
     uint32_t eeprom_clusters = (gEepromSize != 0) ? 1u : 0u;
-    uint32_t save_ram_clusters = save_ram ? (FLASHRAM_SIZE / CLUSTER_SIZE) : 0u;
+    uint32_t save_ram_clusters = save_ram_size() / CLUSTER_SIZE;
     uint32_t rom_clusters = gRomSize / CLUSTER_SIZE;
     const struct {
         uint32_t start;
@@ -528,7 +545,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     assert(cluster_offset == (FLASHRAM_CLUSTER_START + 2));
                     size = 128 * 1024;
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
-                      init_dir_entry(++entries, "ROM     FLA", "ROM.fla", cluster_offset, size, 0); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
+                      init_dir_entry(++entries, "ROM     FLA", "ROM.fla", cluster_offset, save_ram_size(), 0); // DaisyDrive64 doesn't differentiate between SRAM and FRAM for filenames.
                       entries++;
                     }
 
@@ -549,9 +566,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     assert(cluster_offset == (FLASHRAMFLIP_CLUSTER_START + 2));
                     if ((gSRAMPresent != false) || (gFramPresent != false)) {
                       if (gFramPresent != false) {
-                        init_dir_entry(++entries, "ROMF    FLA", "ROMF.flash", cluster_offset, size, 0); // Same as N64 just byteflipped, fla for Ares emulator support.
+                        init_dir_entry(++entries, "ROMF    FLA", "ROMF.flash", cluster_offset, save_ram_size(), 0); // Same as N64 just byteflipped, fla for Ares emulator support.
                       } else {
-                        init_dir_entry(++entries, "ROMF    RAM", "ROMF.ram", cluster_offset, size, 0); // Same as N64 just byteflipped, ram for Ares emulator support.
+                        init_dir_entry(++entries, "ROMF    RAM", "ROMF.ram", cluster_offset, save_ram_size(), 0); // Same as N64 just byteflipped, ram for Ares emulator support.
                       }
                       entries++;
                     }
@@ -639,8 +656,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         return -1;
                       }
                   } else if (cluster >= FLASHRAMFLIP_CLUSTER_START) {
-                      // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
-                      // Also support Dezaemon's banked SRAM.
+                      // Read SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, true)) {
@@ -674,8 +690,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         written += 512;
                       }
                   } else if (cluster >= FLASHRAM_CLUSTER_START) {
-                      // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
-                      // Also support Dezaemon's banked SRAM.
+                      // Read SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, false)) {
@@ -752,9 +767,8 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       if (!eeprom_write_sector(cluster_offset, buffer)) {
                         return -1;
                       }
-                  } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + 4)) {
-                      // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
-                      // Also support Dezaemon's banked SRAM.
+                  } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
+                      // Write SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
 
                       if (gFramPresent != 0) {
@@ -772,9 +786,8 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       return -1;
                   } else if (cluster >= N64ROM_CLUSTER_START) {
                       return -1;
-                  } else if ((cluster >= FLASHRAM_CLUSTER_START) && ((cluster < (FLASHRAM_CLUSTER_START + 4)))) {
-                      // Read SRAM/FRAM -- check if the cart responds to Flashram info request first, if not treat as SRAM.
-                      // TODO: support Dezaemon's banked SRAM.
+                  } else if ((cluster >= FLASHRAM_CLUSTER_START) && (cluster < FLASHRAM_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
+                      // Write SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       if (gFramPresent != 0) {
                         if (!FlashRamWrite512B(address, buffer, false)) {
@@ -791,6 +804,8 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       if (!eeprom_write_sector(cluster_offset, buffer)) {
                         return -1;
                       }
+                  } else {
+                      return -1;
                   }
                 }
             }

@@ -109,8 +109,8 @@ Files on the drive:
 | `ROM.v64` | ROM in v64 (halfword-swapped) byte order |
 | `ROMF.z64` | ROM in z64 (big-endian) byte order |
 | `ROM.eep`, `ROMF.eeprom` | EEPROM save, if present |
-| `ROM.fla` | SRAM or FlashRAM save, if present, halfword-swapped |
-| `ROMF.ram` / `ROMF.flash` | SRAM / FlashRAM save, if present, big-endian |
+| `ROM.fla` | SRAM (32 KB) or FlashRAM (128 KB) save, if present, halfword-swapped |
+| `ROMF.ram` / `ROMF.flash` | SRAM (32 KB) / FlashRAM (128 KB) save, if present, big-endian |
 | `CartTest.txt` | Cartridge test report |
 
 ### Writing saves
@@ -120,6 +120,7 @@ Save files can be written back to the cartridge. Only the existing save files ar
 - Overwrite the existing save file in place with a file of the same size, for example `dd if=game.sra of=/Volumes/<drive>/ROMF.ram conv=notrunc`. `cp` onto the existing file also works; on macOS use `cp -X`, so that extended attributes are not written to a `._` file, for which the drive doesn't have any free space. File managers that copy to a temporary file first and then rename it fail with a full-disk error.
 - Do not delete or rename a save file. Writes to it fail until a file with the original name exists again.
 - A 2048-byte EEPROM save from an emulator can be written to a 4 Kbit EEPROM cart. Only the first 512 bytes are stored.
+- Dezaemon 3D has 96 KB of banked SRAM. Only the first 32 KB is listed.
 - Eject the drive before unplugging it. The FlashRAM write-back starts 1 s after the last write, or immediately on eject, and the eject completes after it. After a failed FlashRAM write-back, the eject fails as well.
 - The host caches file contents. To check a written save, eject and reconnect the device, then read the file again.
 
