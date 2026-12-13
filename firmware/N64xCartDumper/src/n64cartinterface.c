@@ -259,8 +259,10 @@ void cartio_init()
 
 
     // Check for an open bus. This means no hw is responding to the set address.
+    // A FlashRAM also drives the bus here, so the check is skipped for
+    // FlashRAM carts, which have no SRAM.
     bool IsOpenBus = true;
-    for (uint32_t i = 0; i < 256; i += 1) {
+    for (uint32_t i = 0; (i < 256) && (gFramPresent == false); i += 1) {
         set_address(SRAM_ADDRESS_START + (i * 2));
         uint32_t OpenBusValue = (uint16_t)(SRAM_ADDRESS_START + (i * 2));
         OpenBusValue = OpenBusValue | (OpenBusValue << 16);
@@ -273,10 +275,6 @@ void cartio_init()
 
     if (IsOpenBus != false) {
         gSRAMPresent = false;
-        set_address(SRAM_ADDRESS_START);
-        for (uint i = 0; i < (sizeof(readarr) / 4); i += 1) {
-            readarr[i] = (((uint32_t)read16()) << 16) | (read16());
-        }
     }
 
     // EEPROM init.
