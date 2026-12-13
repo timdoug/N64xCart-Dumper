@@ -587,7 +587,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
+                      uint32_t address = (((uint32_t)cluster - (EEPROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       ReadEepromData(address / 8, buf);
                   }
                 }
@@ -677,7 +677,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
-                      uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
+                      uint32_t address = (((uint32_t)cluster - (EEPROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
                       WriteEepromData(address / 8, buffer);
                   }
                 }
