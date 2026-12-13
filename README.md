@@ -65,24 +65,31 @@ Important local changes include:
 
 ## Building Firmware
 
-The active firmware build entry is the CMake project in `firmware/N64xCartDumper/`.
+The firmware is a standard Pico SDK project in `firmware/N64xCartDumper/`. Requirements:
 
-Typical build flow:
+- [Pico SDK](https://github.com/raspberrypi/pico-sdk) 2.0.0 or later (tested with 2.3.1), with the `lib/tinyusb` submodule checked out. TinyUSB comes from the SDK.
+- CMake 3.13 or later (tested with 4.5.1).
+- Arm GNU Toolchain (`arm-none-eabi-gcc`, tested with 15.2).
+
+Build:
 
 ```sh
+git clone -b 2.3.1 https://github.com/raspberrypi/pico-sdk.git ~/pico-sdk
+git -C ~/pico-sdk submodule update --init lib/tinyusb
+export PICO_SDK_PATH=~/pico-sdk
+
 cd firmware/N64xCartDumper
-mkdir build
-cd build
-cmake ..
-cmake --build .
-(optional) put pico in bootloader mode and copy the N64xCartDumper.uf2 to the attached drive.
+cmake -B build
+cmake --build build
 ```
 
-The default build is for hardware v2.1, which has the status LED on GPIO29. For the legacy v1.1 board, which has the LED on GPIO26, configure with `cmake -DN64XCART_LED_PIN=26 ..`.
+To flash, hold BOOTSEL while connecting the board, then copy `build/N64xCartDumper.uf2` to the `RPI-RP2` drive.
 
-You will need a working Raspberry Pi Pico / RP2040 build environment, including the Pico SDK, CMake, a supported ARM GCC toolchain, and the TinyUSB dependencies used by this project.
+Build options, passed to the first `cmake` command:
 
-The bundled TinyUSB is version 0.15, which builds with Pico SDK 1.5.1. Pico SDK 2.x is built for a newer TinyUSB and fails to build this project. With CMake 4.x, also set `CMAKE_POLICY_VERSION_MINIMUM=3.5` in the environment for both the configure and build steps, because the CMake files of the SDK 1.5.1 tools set a minimum version below 3.5.
+- `-DN64XCART_LED_PIN=26` builds for the legacy v1.1 board, which has the status LED on GPIO26. The default, 29, is for hardware v2.1.
+- `-DN64XCART_USB_VID=0x....` and `-DN64XCART_USB_PID=0x....` set the USB IDs. The default is the TinyUSB test VID 0xCafe.
+- The build type defaults to Debug, because the cartridge bus timing has only been tested with it.
 
 ## Using the Device
 
