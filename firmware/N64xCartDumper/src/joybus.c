@@ -20,7 +20,7 @@
 #include "pico/platform.h"
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
-#include "generated/joybus.pio.h"
+#include "joybus.pio.h"
 #include "joybus.h"
 
 // Number of times each EEPROM command is sent before giving up.
