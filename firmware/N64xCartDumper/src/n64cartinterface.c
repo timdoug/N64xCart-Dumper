@@ -35,9 +35,9 @@ uint32_t readarr[32768];
 
 // CRC-32 of the IPL3 (ROM offsets 0x40-0xFFF). The CRC_NUS_* values are
 // over the halfword-swapped bytes that read16() stores; the comments give
-// the same CRCs over big-endian (z64) bytes. The CRC_Z64_* values are over
-// big-endian bytes only, and CRC_Z64_5101 covers only ROM offsets
-// 0x40-0xBFF.
+// the same CRCs over big-endian (z64) bytes. The CRC_Z64_* and CRC_iQue_*
+// values are over big-endian bytes only, and CRC_Z64_5101 covers only ROM
+// offsets 0x40-0xBFF.
 #define CRC_NUS_6101 0x9AF30466 //0x6170A4A1
 #define CRC_NUS_6102 0x6D089C64 //0x90BB6CB5
 #define CRC_NUS_6103 0x211BA9FB //0x0B050EE0
@@ -597,15 +597,6 @@ void cartio_init()
     case CRC_NUS_6101:
         gCICName = "6101";
     break;
-    case CRC_iQue_1:
-        gCICName = "iQue 1";
-    break;
-    case CRC_iQue_2:
-        gCICName = "iQue 2";
-    break;
-    case CRC_iQue_3:
-        gCICName = "iQue 3";
-    break;
 
     case CRC_NUS_6102:
         gCICName = "6102";
@@ -639,6 +630,18 @@ void cartio_init()
         gCICName = "5101";
     } else if (strcmp(gCICName, "Unknown") == 0) {
         switch (crc_z64) {
+        case CRC_iQue_1:
+            gCICName = "iQue 1";
+        break;
+
+        case CRC_iQue_2:
+            gCICName = "iQue 2";
+        break;
+
+        case CRC_iQue_3:
+            gCICName = "iQue 3";
+        break;
+
         case CRC_Z64_7102:
             gCICName = "7102";
         break;
