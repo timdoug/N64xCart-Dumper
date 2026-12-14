@@ -1079,6 +1079,15 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                           FlashString = "Write failed, eject to retry";
                         }
 
+                        // The flash type is the low byte of the second
+                        // word read after the probe, so it is shown only
+                        // if the first word was the FlashRAM ID. On other
+                        // carts that byte is save data.
+                        char FlashType[8] = "";
+                        if ((gFramPresent != 0) || gFlashUnknown) {
+                          snprintf(FlashType, sizeof(FlashType), " (%02X)", gFlashType);
+                        }
+
                         // The title field is 20 bytes and may lack a
                         // terminating zero, so the precision limits it.
                         snprintf(buf, SECTOR_SIZE,
@@ -1086,7 +1095,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         "    Firmware   - %s\n"
                         "    EEPROM     - %s\n"
                         "    SRAM       - %s\n"
-                        "    FlashRam   - %s (%02X)\n"
+                        "    FlashRam   - %s%s\n"
                         "    CIC        - %s %s\n"
                         "    Romsize    - %luMB\n"
                         "    RomName    - %.20s\n"
@@ -1097,7 +1106,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         N64XCART_VERSION,
                         EepString,
                         SramString,
-                        FlashString, gFlashType,
+                        FlashString, FlashType,
                         CICString,
                         gCICName,
                         (gRomSize / (1024 * 1024)),
