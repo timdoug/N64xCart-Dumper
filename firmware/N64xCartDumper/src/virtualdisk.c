@@ -1049,6 +1049,11 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                   } else if (cluster >= Z64ROM_CLUSTER_START) {
                       // Read Z64 rom
                       uint32_t address = (((uint32_t)cluster - (Z64ROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
+                      if (address >= gRomSize) {
+                        // Past the ROM. These clusters are marked bad.
+                        memset(buf, 0, SECTOR_SIZE);
+                        return (int32_t)512;
+                      }
                       address += 0x10000000;
                       set_address(address);
                       for (uint32_t i = 0; i < 256; i += 1) {
@@ -1059,6 +1064,11 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       volatile uint32_t n64romstart = N64ROM_CLUSTER_START;
                       n64romstart = n64romstart;
                       uint32_t address = (((uint32_t)cluster - (N64ROM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
+                      if (address >= gRomSize) {
+                        // Past the ROM. These clusters are marked bad.
+                        memset(buf, 0, SECTOR_SIZE);
+                        return (int32_t)512;
+                      }
                       address += 0x10000000;
                       uint32_t written = 0;
                       while (buf_size) {
