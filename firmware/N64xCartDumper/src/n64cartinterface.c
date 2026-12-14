@@ -131,14 +131,55 @@ static void ReadRomHalfwords(uint32_t offset, uint16_t *buffer)
 #define ROM_MIRROR_CHECK_SAMPLES 64u
 #define ROM_MIRROR_CHECK_STRIDE  ((4u << 20) / ROM_MIRROR_CHECK_SAMPLES)
 
-// Returns true if the 4 MB of ROM data at offset is a repeat of the data
-// at base. A mirror repeats the whole 4 MB, while two equal blocks in
+// Number of times a pair of compared blocks is read until two reads match.
+#define ROM_SAMPLE_ATTEMPTS 4u
+
+// Reads the blocks at base and offset, then the first halfword of the ROM
+// header, until two reads in a row give the same blocks with a header of
+// 0x8037. An undriven bus reads the header as 0x0000, so a read of the
+// blocks while the contact is lost does not count. Returns false if the
+// reads never match.
+static bool ReadRomSamplePair(uint32_t base, uint32_t offset, uint16_t *base_data, uint16_t *data)
+{
+    uint16_t check_base[ROM_MIRROR_CHECK_HALFWORDS];
+    uint16_t check[ROM_MIRROR_CHECK_HALFWORDS];
+    bool valid = false;
+
+    for (uint32_t attempt = 0; attempt < ROM_SAMPLE_ATTEMPTS; attempt += 1) {
+        ReadRomHalfwords(base, check_base);
+        ReadRomHalfwords(offset, check);
+        set_address(CART_ADDRESS_START);
+        bool header = (read16() == 0x8037);
+        if (valid && header &&
+            (memcmp(check_base, base_data, sizeof(check_base)) == 0) &&
+            (memcmp(check, data, sizeof(check)) == 0)) {
+            return true;
+        }
+
+        memcpy(base_data, check_base, sizeof(check_base));
+        memcpy(data, check, sizeof(check));
+        valid = header;
+    }
+
+    return false;
+}
+
+// Result of a check at one 4 MB step of the ROM size detection.
+enum rom_check {
+    ROM_CHECK_NO,
+    ROM_CHECK_YES,
+    ROM_CHECK_UNREADABLE, // the header did not read correctly
+};
+
+// Returns ROM_CHECK_YES if the 4 MB of ROM data at offset is a repeat of
+// the data at base. A mirror repeats the whole 4 MB, while two equal blocks in
 // different parts of a ROM are usually far shorter, so blocks spread over
 // the 4 MB are compared. Padding, either one halfword throughout or a
 // longer repeating pattern, gives the same data in every block, so data
 // with all blocks equal does not count as a repeat. A padded ROM is then
-// dumped in full.
-static bool RomDataRepeats(uint32_t offset, uint32_t base)
+// dumped in full. Blocks that never read the same twice with a good
+// header give ROM_CHECK_UNREADABLE.
+static enum rom_check RomDataRepeats(uint32_t offset, uint32_t base)
 {
     uint16_t first[ROM_MIRROR_CHECK_HALFWORDS];
     uint16_t base_data[ROM_MIRROR_CHECK_HALFWORDS];
@@ -146,10 +187,13 @@ static bool RomDataRepeats(uint32_t offset, uint32_t base)
     bool padding = true;
 
     for (uint32_t s = 0; s < ROM_MIRROR_CHECK_SAMPLES; s += 1) {
-        ReadRomHalfwords(base + (s * ROM_MIRROR_CHECK_STRIDE), base_data);
-        ReadRomHalfwords(offset + (s * ROM_MIRROR_CHECK_STRIDE), data);
+        if (!ReadRomSamplePair(base + (s * ROM_MIRROR_CHECK_STRIDE), offset + (s * ROM_MIRROR_CHECK_STRIDE),
+                               base_data, data)) {
+            return ROM_CHECK_UNREADABLE;
+        }
+
         if (memcmp(base_data, data, sizeof(data)) != 0) {
-            return false;
+            return ROM_CHECK_NO;
         }
 
         if (s == 0) {
@@ -159,12 +203,16 @@ static bool RomDataRepeats(uint32_t offset, uint32_t base)
         }
     }
 
-    return !padding;
+    return padding ? ROM_CHECK_NO : ROM_CHECK_YES;
 }
 
-// Returns true if the bus is not driven at offset. Reads of an undriven
-// bus give the low 16 bits of the address.
-static bool RomOpenBus(uint32_t offset)
+// Returns ROM_CHECK_YES if the bus is not driven at offset. Reads of an
+// undriven bus give the low 16 bits of the address. A cart that loses
+// contact gives the same reads, so after each read at offset, the first
+// halfword of the ROM header is read too, and the result is
+// ROM_CHECK_UNREADABLE unless it reads 0x8037, which an undriven bus at
+// the start of the ROM reads as 0x0000.
+static enum rom_check RomOpenBus(uint32_t offset)
 {
     for (uint32_t y = 0; y < 256; y += 1) {
         set_address(CART_ADDRESS_START + offset + (y * 2));
@@ -172,11 +220,16 @@ static bool RomOpenBus(uint32_t offset)
         OpenBusValue = OpenBusValue | (OpenBusValue << 16);
         uint32_t readcheck = (((uint32_t)read16()) << 16) | (read16());
         if (readcheck != OpenBusValue) {
-            return false;
+            return ROM_CHECK_NO;
+        }
+
+        set_address(CART_ADDRESS_START);
+        if (read16() != 0x8037) {
+            return ROM_CHECK_UNREADABLE;
         }
     }
 
-    return true;
+    return ROM_CHECK_YES;
 }
 
 // Returns the ROM size, a multiple of 4 MB up to 64 MB.
@@ -188,25 +241,66 @@ static bool RomOpenBus(uint32_t offset)
 // at 40 MB repeats the data at 32 MB, and a 12 MB ROM repeats the data at
 // 8 MB from 12 MB on. For each 4 MB step x, the data at x is compared with
 // the start of the ROM and with the start of the last chip of an x-byte
-// ROM. An open bus at x also ends the ROM.
+// ROM. An open bus at x also ends the ROM. Returns 0 if a check gives
+// ROM_CHECK_UNREADABLE: after a loss of contact, every check would
+// otherwise give ROM_CHECK_NO, and the result would be 64 MB.
 static uint32_t DetectRomSize(void)
 {
     for (uint32_t x = 4u << 20; x < (64u << 20); x += 4u << 20) {
-        if (RomDataRepeats(x, 0)) {
-            return x;
-        }
-
         uint32_t last_chip = x & (x - 1u);
-        if ((last_chip != 0) && RomDataRepeats(x, last_chip)) {
-            return x;
+        enum rom_check check = RomDataRepeats(x, 0);
+        if ((check == ROM_CHECK_NO) && (last_chip != 0)) {
+            check = RomDataRepeats(x, last_chip);
         }
 
-        if (RomOpenBus(x)) {
+        if (check == ROM_CHECK_NO) {
+            check = RomOpenBus(x);
+        }
+
+        if (check == ROM_CHECK_UNREADABLE) {
+            return 0;
+        }
+
+        if (check == ROM_CHECK_YES) {
             return x;
         }
     }
 
     return 64u << 20;
+}
+
+// Number of times the ROM size is detected until two results in a row
+// match.
+#define ROM_SIZE_ATTEMPTS 4u
+
+// Each pair of compared blocks is read until two reads match, each with a
+// good read of the ROM header, and RomOpenBus() reads the header between
+// its reads, so a single bad read or a short loss of contact does not
+// change the result of a detection. A wrong result needs the same fault
+// twice. The size is therefore detected until two results in a row match,
+// and that result is used. If they never match, the largest result is
+// used: a dump that is too large holds mirrored data after the end of the
+// ROM, while a dump that is too small loses data. A detection that read
+// the header wrong gives 0, which never counts as a match. Returns 0 if
+// every detection gave 0.
+static uint32_t DetectRomSizeChecked(void)
+{
+    uint32_t size = DetectRomSize();
+    uint32_t largest = size;
+    for (uint32_t attempt = 1; attempt < ROM_SIZE_ATTEMPTS; attempt += 1) {
+        uint32_t check = DetectRomSize();
+        if ((check != 0) && (check == size)) {
+            return size;
+        }
+
+        if (check > largest) {
+            largest = check;
+        }
+
+        size = check;
+    }
+
+    return largest;
 }
 
 // Number of attempts to read the first 4 bytes of SRAM, and to write them
@@ -401,12 +495,23 @@ void cartio_init()
     // Without a valid header, blink the LED quickly and read the header
     // again after each blink, so that the device still starts after a
     // single bad read. USB is not started until the header reads
-    // correctly, so the device does not enumerate before that.
+    // correctly, so the device does not enumerate before that. The ROM
+    // size detection reads the header throughout. If it read wrong in
+    // every detection, the LED blinks, and the header is read and the
+    // size detected again. The largest result is used if no two
+    // detections in a row match, which can follow a loss of contact after
+    // the first detection, so the header must also read correctly after
+    // the detection.
     while (true) {
         set_address(CART_ADDRESS_START);
         uint32_t read = (((uint32_t)read16()) << 16) | (read16());
         if (read == 0x80371240) {
-            break;
+            gRomSize = DetectRomSizeChecked();
+            set_address(CART_ADDRESS_START);
+            read = (((uint32_t)read16()) << 16) | (read16());
+            if ((gRomSize != 0) && (read == 0x80371240)) {
+                break;
+            }
         }
 
         gpio_put(PICO_DEFAULT_LED_PIN, true);
@@ -414,8 +519,6 @@ void cartio_init()
         gpio_put(PICO_DEFAULT_LED_PIN, false);
         sleep_ms(100);
     }
-
-    gRomSize = DetectRomSize();
 
     // Check for FRAM presence by writing the FlashRAM status command to
     // 0x0801'0000. That address is past the 32K of a standard SRAM, but an
