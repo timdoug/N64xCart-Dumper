@@ -71,7 +71,6 @@ bool SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
 bool SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);
 
 extern uint32_t gRomSize;
-extern uint32_t readarr[32768];
 extern uint32_t gFramPresent;
 extern uint32_t gSRAMPresent;
 

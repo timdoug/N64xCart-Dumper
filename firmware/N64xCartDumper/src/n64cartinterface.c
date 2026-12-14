@@ -31,7 +31,9 @@
 
 #define CART_ADDRESS_START (0x10000000)
 #define SRAM_ADDRESS_START (0x08000000)
-uint32_t readarr[32768];
+
+// The two words read after the FlashRAM status command.
+static uint32_t readarr[2];
 
 // CRC-32 of the IPL3 (ROM offsets 0x40-0xFFF). The CRC_NUS_* values are
 // over the halfword-swapped bytes that read16() stores; the comments give
