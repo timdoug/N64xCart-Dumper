@@ -78,6 +78,7 @@ pico_generate_pio_header(N64xCartDumper ${CMAKE_CURRENT_LIST_DIR}/src/joybus.pio
 
 target_link_libraries(N64xCartDumper PRIVATE
   pico_stdlib
+  pico_unique_id
   hardware_pio
   tinyusb_device
   tinyusb_board

@@ -91,7 +91,7 @@ Changes in this fork:
 - Every cluster outside the files is marked bad in the FAT, so the drive doesn't have any free space and writes outside the save files fail. Writes to a save file fail after the host deletes it, while the directory or FAT written by the host places another file on the clusters of the save, and while the root directory holds a folder. Writes that end before the end of a sector fail. The volume passes fsck_msdos.
 - Status LED stays on during writes and until cached FlashRAM data is written back, and blinks fast after a failed FlashRAM write-back until a later write-back succeeds.
 - Firmware version in `CartTest.txt`.
-- USB VID and PID set at configure time. The CDC serial port from the TinyUSB example is removed.
+- USB VID and PID set at configure time. The USB serial number is the unique ID of the board. The CDC serial port from the TinyUSB example is removed.
 - Standard Pico SDK 2.x project, built with the TinyUSB bundled with the SDK.
 
 ## Building Firmware
