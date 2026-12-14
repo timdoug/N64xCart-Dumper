@@ -1015,7 +1015,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                     }
 
                     cluster_offset += (size / CLUSTER_SIZE) + 1;
-                    size = 2 * 1024;
+                    size = SECTOR_SIZE;
                     assert(cluster_offset == (CARTTEST_CLUSTER_START + 2));
                     init_dir_entry(++entries, "CARTTESTTXT", "CartTest.txt", cluster_offset, size, ATTR_READONLY);
                     entries++;
@@ -1090,7 +1090,11 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
 
                         // The title field is 20 bytes and may lack a
                         // terminating zero, so the precision limits it.
-                        snprintf(buf, SECTOR_SIZE,
+                        // The file is listed as one sector, and the rest
+                        // of the sector after the report is filled with
+                        // spaces and ends with a newline, so that the file
+                        // holds only text.
+                        int len = snprintf(buf, SECTOR_SIZE,
                         "\nCart tester report:\n\n"
                         "    Firmware   - %s\n"
                         "    EEPROM     - %s\n"
@@ -1116,6 +1120,12 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         ((gGameCode[2] >> 8) & 0xFF),
                         (gGameCode[2] & 0xFF)
                         );
+                        uint8_t *text = (uint8_t *)buf;
+                        if ((len >= 0) && ((uint32_t)len < (SECTOR_SIZE - 1u))) {
+                          memset(&text[len], ' ', (SECTOR_SIZE - 1u) - (uint32_t)len);
+                        }
+
+                        text[SECTOR_SIZE - 1u] = '\n';
                       } else {
                         memset(buf, 0, SECTOR_SIZE);
                       }
