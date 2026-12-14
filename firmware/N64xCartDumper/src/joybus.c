@@ -162,11 +162,35 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     // or 0xC0 for a 16 Kbit EEPROM, then a status byte. The command is
     // retried, so a single missed response at power-up does not hide the
     // EEPROM until the next power cycle.
+    //
+    // The two types differ in one bit. A 4 Kbit EEPROM taken as 16 Kbit
+    // repeats its 64 blocks through the 2048-byte file, and a 2048-byte
+    // save written to it overwrites the first 512 bytes with the last 512,
+    // so the command is repeated until two responses match. The status
+    // byte is not compared.
     ReadCount = 0;
     gEepromSize = 0;
     const uint8_t infoCommand[] = {0x00};
     uint8_t info[3];
-    if (EepromCommand(infoCommand, sizeof(infoCommand), info, sizeof(info), EEPROM_ATTEMPTS) && (info[0] == 0)) {
+    uint8_t check[3];
+    bool infoKnown = false;
+    if (EepromCommand(infoCommand, sizeof(infoCommand), info, sizeof(info), EEPROM_ATTEMPTS)) {
+        for (uint32_t attempt = 0; attempt < EEPROM_READ_ATTEMPTS; attempt += 1) {
+            sleep_us(200);
+            if (!EepromCommand(infoCommand, sizeof(infoCommand), check, sizeof(check), EEPROM_ATTEMPTS)) {
+                break;
+            }
+
+            if (memcmp(check, info, 2) == 0) {
+                infoKnown = true;
+                break;
+            }
+
+            memcpy(info, check, sizeof(info));
+        }
+    }
+
+    if (infoKnown && (info[0] == 0)) {
         if (info[1] == 0x80) {
             // 4K Eeprom.
             ReadCount = 64;
