@@ -48,12 +48,12 @@ void __time_critical_func(convertToPio)(const uint8_t* command, const int len, u
     }
     for (i = 0; i < len; i++) {
         for (int j = 0; j < 8; j++) {
-            result[i / 2] += (uint32_t)(1 << (2 * (8 * (i % 2) + j) + 1));
-            result[i / 2] += (uint32_t)((!!(command[i] & (0x80u >> j))) << (2 * (8 * (i % 2) + j)));
+            result[i / 2] += 1u << (2 * (8 * (i % 2) + j) + 1);
+            result[i / 2] += (uint32_t)(!!(command[i] & (0x80u >> j))) << (2 * (8 * (i % 2) + j));
         }
     }
     // End bit
-    result[len / 2] += 3 << (2 * (8 * (len % 2)));
+    result[len / 2] += 3u << (2 * (8 * (len % 2)));
 }
 
 PIO pio = pio0;
