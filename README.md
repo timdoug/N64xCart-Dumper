@@ -6,6 +6,19 @@ N64xCart Dumper is a source-available hardware / firmware project for dumping Ni
   <img src="extras/N64xCart-Dumper.png" alt="N64xCart-Dumper assembled board" width="720">
 </p>
 
+## About This Fork
+
+This is a fork of [Auroxin/N64xCart-Dumper](https://github.com/Auroxin/N64xCart-Dumper). The hardware is the same. The firmware has fixes from testing on a v2.1 board and verified EEPROM and FlashRAM writes.
+
+Main differences from the original firmware:
+
+- ROM reads use the ALE pins of the N64xCart Dumper boards, so ROM dumps on v2.1 are correct.
+- EEPROM and FlashRAM writes are read back from the cartridge and checked. Failed reads and writes return an error to the host.
+- The SRAM bytes overwritten by the FlashRAM probe at power-up are written back.
+- Builds with Pico SDK 2.x.
+
+See [Firmware](#firmware) for the full list. The rest of this README is from the original project, with updates for the new firmware.
+
 ## Project Status
 
 This repository contains:
@@ -62,6 +75,23 @@ Important local changes include:
 - Hardware pin and LED configuration adapted for this board.
 - Virtual disk label/product information updated for N64xCart Dumper.
 - Project files arranged under `firmware/N64xCartDumper/`.
+
+Changes in this fork:
+
+- ALE_L and ALE_H on GPIO16 and GPIO17, the pins of both N64xCart Dumper boards, with an address setup time of about 180 ns. GPIO28 is an input.
+- Status LED on GPIO29 for hardware v2.1. Use `-DN64XCART_LED_PIN=26` for v1.1.
+- Detection of ROM sizes that are not a power of two, such as the 40 MB Paper Mario and Ogre Battle 64 carts.
+- Detection of the 5101 and 7102 CICs, and of the 5167 CIC of 64DD conversion hacks.
+- The first 4 bytes of SRAM are read before the FlashRAM probe at power-up and written back after it, unless the probe finds a FlashRAM. If they do not read back, `CartTest.txt` shows an error with the original 4 bytes, and the SRAM save is read-only. If they read differently each time, if the second halfword of a burst read differs from a separate read of it, or if they read as an undriven bus while the rest of the save area reads as data, the probe is skipped. If the result of the probe reads differently each time, the save type is unknown. In both cases, the cart is listed without an SRAM or FlashRAM save, and `CartTest.txt` shows an error.
+- SRAM saves are 32 KB files. SRAM is reported as absent on FlashRAM carts. A FlashRAM of an unknown type is listed without a save file.
+- Each EEPROM block is read back 15 ms after the write and rewritten up to 4 times on a mismatch. If the write changed the other block of the 16-byte row, the original contents of that block are written back. EEPROM access is limited to the size of the EEPROM, so the extra bytes of a 2048-byte save written to a 4 Kbit cart are dropped.
+- FlashRAM writes are collected in a RAM copy of one 16 KB sector and written back a whole sector at a time. Each page is read until two reads match, and the pages the host did not write are compared with the cartridge again before anything is erased. A page that differs is read a third time. If that read matches the RAM copy, the page counts as unchanged. Otherwise the write-back fails without changing the cartridge, and if the third read matches the second, the data on the cartridge replaces the RAM copy of the page. Without an erase, only the pages the host wrote are programmed. After an erase, every page of the sector that differs from the RAM copy is programmed, and a failed page or a page that cannot be read does not stop the write-back. A second timeout, or a cart that stops responding after a timeout, stops it. After a failed write-back, the sector stays in RAM, and reading the save returns the RAM copy for that sector. An eject or a SYNCHRONIZE CACHE from the host writes it back again.
+- EEPROM and FlashRAM transfers time out, and failed reads and writes fail the SCSI command.
+- Every cluster outside the files is marked bad in the FAT, so the drive doesn't have any free space and writes outside the save files fail. Writes to a save file fail after the host deletes it, while the directory or FAT written by the host places another file on the clusters of the save, and while the root directory holds a folder. The volume passes fsck_msdos.
+- Status LED stays on during writes and until cached FlashRAM data is written back, and blinks fast after a failed FlashRAM write-back until a later write-back succeeds.
+- Firmware version in `CartTest.txt`.
+- USB VID and PID set at configure time. The CDC serial port from the TinyUSB example is removed.
+- Standard Pico SDK 2.x project, built with the TinyUSB bundled with the SDK.
 
 ## Building Firmware
 
