@@ -255,7 +255,9 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
 // The write command is sent once. If the reply is lost, the EEPROM may
 // have started the write cycle, so the next command is sent only after
 // EEPROM_WRITE_TIME_MS in either case. Returns false if the other block
-// cannot be read or the reply is 0x80 (busy).
+// cannot be read, and the write command is then not sent. The reply, 0x00
+// or 0x80 (busy), is not used. Whether the write took effect is taken
+// from the read-back of the block.
 static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *data)
 {
     const uint8_t otherCommand[] = {0x04, (uint8_t)(block ^ 1u)};
@@ -270,9 +272,34 @@ static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *
 
     sleep_us(200);
     uint8_t status;
-    bool replied = EepromCommand(writeCommand, sizeof(writeCommand), &status, 1, 1);
+    EepromCommand(writeCommand, sizeof(writeCommand), &status, 1, 1);
     sleep_ms(EEPROM_WRITE_TIME_MS);
-    return !replied || (status == 0);
+    return true;
+}
+
+// A write command with a bad bit in the block number stores the data in
+// another block and leaves its own block as it was. Each write command is
+// sent only to a block that holds other data, so if the block reads back
+// with the data after the command, the command went to that block. The
+// other write commands since the last matching comparison are recorded
+// here, with the block number and the data. gEepromSuspectCount counts
+// past EEPROM_SUSPECTS, and EepromBlockExplained() then returns false for
+// every block.
+#define EEPROM_SUSPECTS 8u
+static uint8_t gEepromSuspectBlock[EEPROM_SUSPECTS];
+static uint8_t gEepromSuspectData[EEPROM_SUSPECTS][8];
+static uint32_t gEepromSuspectCount = 0;
+
+static void EepromSuspect(uint8_t block, const uint8_t *data)
+{
+    if (gEepromSuspectCount < EEPROM_SUSPECTS) {
+        gEepromSuspectBlock[gEepromSuspectCount] = block;
+        memcpy(gEepromSuspectData[gEepromSuspectCount], data, 8);
+    }
+
+    if (gEepromSuspectCount <= EEPROM_SUSPECTS) {
+        gEepromSuspectCount += 1;
+    }
 }
 
 // Writes one 8-byte block and reads it back after the write cycle. A block
@@ -308,8 +335,11 @@ static bool __time_critical_func(WriteEepromBlock)(uint8_t block, const uint8_t 
         // SendEepromWrite() reads the block that is not written just before
         // the write command, so a write of one block keeps the data of the
         // other.
+        // The block of a write command is recorded by EepromSuspect()
+        // unless it reads back with the data afterwards.
         bool sent;
-        if (!otherCorrect) {
+        bool restore = !otherCorrect;
+        if (restore) {
             if (otherWrites == EEPROM_WRITE_ATTEMPTS) {
                 return false;
             }
@@ -335,25 +365,243 @@ static bool __time_critical_func(WriteEepromBlock)(uint8_t block, const uint8_t 
                        (memcmp(otherAfter, other, sizeof(other)) == 0);
         blockCorrect = ReadEepromBlock(block, readback) &&
                        (memcmp(readback, data, sizeof(readback)) == 0);
+        if (restore && !otherCorrect) {
+            EepromSuspect(block ^ 1u, other);
+        } else if (!restore && !blockCorrect) {
+            EepromSuspect(block, data);
+        }
+
         if (blockCorrect && otherCorrect) {
             return true;
         }
     }
 }
 
+// Number of times the whole EEPROM is compared after a sector write.
+#define EEPROM_VERIFY_PASSES 4
+
+// Number of blocks that may differ in one comparison. A write command
+// with a bad bit in the block number changes one block, and on a 16 Kbit
+// EEPROM also byte 0 of the other block of its row.
+#define EEPROM_REPAIR_BLOCKS 4
+
+// Image of the whole EEPROM with the data of every sector write since the
+// last write that ended with a matching comparison. Valid while
+// gEepromImagePending is set. gEepromUnsettled marks the blocks of a
+// failed sector write that were not read back with the new data, so that
+// the cart may hold the old or the new data in them.
+static uint8_t gEepromImage[2048];
+static bool gEepromImagePending = false;
+static bool gEepromUnsettled[256];
+
+// Reads the whole EEPROM until two passes in a row match. Each block of a
+// pass is read until two reads match, but two matching bad reads of a
+// block would put wrong data in the image, and the comparison after a
+// write would then write it to the cart. Returns false if a read fails or
+// the passes differ EEPROM_READ_ATTEMPTS times.
+static bool ReadEepromImage(uint8_t *image)
+{
+    // Static, to keep the stack within PICO_STACK_SIZE.
+    static uint8_t check[2048];
+    for (uint32_t address = 0; address < gEepromSize; address += 512) {
+        if (!ReadEepromData(address / 8, &image[address])) {
+            return false;
+        }
+    }
+
+    for (uint32_t attempt = 0; attempt < EEPROM_READ_ATTEMPTS; attempt += 1) {
+        for (uint32_t address = 0; address < gEepromSize; address += 512) {
+            if (!ReadEepromData(address / 8, &check[address])) {
+                return false;
+            }
+        }
+
+        if (memcmp(check, image, gEepromSize) == 0) {
+            return true;
+        }
+
+        memcpy(image, check, gEepromSize);
+    }
+
+    return false;
+}
+
+// Returns true if block d, read from the cart as cart, which differs from
+// its image, can be the result of a recorded write command. With one bad
+// bit in its block number, a write command stores its data in the block at
+// that block number. On a 16 Kbit EEPROM, the write also sets byte 0 of
+// the other block of that row to 0xFF, since that block was not the last
+// one read. A data bit that read wrong through the image read gives other
+// differences, which do not count, so the comparison fails without
+// writing the bad bit to the save.
+static bool EepromBlockExplained(uint32_t d, const uint8_t *cart, const uint8_t *image)
+{
+    if (gEepromSuspectCount > EEPROM_SUSPECTS) {
+        return false;
+    }
+
+    for (uint32_t n = 0; n < gEepromSuspectCount; n += 1) {
+        for (uint32_t bit = 1; bit < (gEepromSize / 8u); bit <<= 1) {
+            uint32_t target = gEepromSuspectBlock[n] ^ bit;
+            if ((target == d) && (memcmp(cart, gEepromSuspectData[n], 8) == 0)) {
+                return true;
+            }
+
+            if (((target ^ 1u) == d) && (cart[0] == 0xFF) && (memcmp(&cart[1], &image[1], 7) == 0)) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// Ends a failed sector write. Without a recorded command, the blocks
+// outside the sector are unchanged, and the image is dropped, so that the
+// next write reads it again.
+static bool EepromWriteFailed(void)
+{
+    if (gEepromSuspectCount == 0) {
+        gEepromImagePending = false;
+    }
+
+    return false;
+}
+
+// Writes the 64 blocks from block offset. With a bad bit in the block
+// number of a write command, the data is stored in another block, and only
+// the missing write is seen in the read-back of WriteEepromBlock(). The
+// whole EEPROM is therefore read before the first write command. A write
+// command whose block reads back with the data went to that block, and
+// the other blocks are then unchanged. After any other write command,
+// recorded by EepromSuspect(), the whole EEPROM is compared with the image
+// and the new data. A block outside the sector that differs is written
+// again only if the difference counts for EepromBlockExplained() and at
+// most EEPROM_REPAIR_BLOCKS blocks differ. Otherwise the image or the
+// reads are wrong, and the write fails without a repair.
+//
+// Two matching bad reads of a block can make WriteEepromBlock() skip a
+// block that differs, or keep a wrong copy of the other block of the row
+// and write it back. The other block of a row is in the same sector, so
+// after every write, at least the sector is compared with the data of the
+// host, and a block of it that differs is written again. That data does
+// not come from a read of the cart, so a bad read cannot put wrong data
+// in it. The comparison is repeated until it matches, up to
+// EEPROM_VERIFY_PASSES times.
+//
+// A sector that already holds the data is not written, and the whole
+// EEPROM is then not read. That skips the comparison, so the sector must
+// match in two separate reads, and two matching bad reads of a block
+// cannot hide a change.
+//
+// After a failed write with a recorded command, other blocks of the cart
+// may still be wrong, so the image is kept. The next write adds its data
+// to that image and runs the comparison even if its sector already holds
+// the data, until a comparison matches. The blocks of the failed write
+// that were not read back with the new data are left out of the
+// comparison, so that the data of a failed write is never written by a
+// later one. After a failed write without a recorded command, the other
+// blocks are unchanged, and the image is dropped.
 bool __time_critical_func(WriteEepromData)(uint32_t offset, uint8_t *buffer)
 {
     if (gEepromSize == 0) {
         return false;
     }
 
-    for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
-        if (!WriteEepromBlock((uint8_t)(WriteIndex + offset), &buffer[WriteIndex * 8])) {
+    if (!gEepromImagePending) {
+        // The image is free until the first write command, so it holds the
+        // sector for the check.
+        bool unchanged = true;
+        for (uint32_t read = 0; unchanged && (read < 2); read += 1) {
+            if (!ReadEepromData(offset, gEepromImage)) {
+                return false;
+            }
+
+            unchanged = (memcmp(gEepromImage, buffer, 512) == 0);
+        }
+
+        if (unchanged) {
+            return true;
+        }
+
+        if (!ReadEepromImage(gEepromImage)) {
             return false;
         }
 
+        gEepromSuspectCount = 0;
+        memset(gEepromUnsettled, 0, sizeof(gEepromUnsettled));
+    }
+
+    memcpy(&gEepromImage[offset * 8], buffer, 512);
+    gEepromImagePending = true;
+    bool written = true;
+    for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
+        uint32_t block = WriteIndex + offset;
+        gEepromUnsettled[block] = true;
+    }
+
+    for (uint32_t WriteIndex = 0; WriteIndex < 64; WriteIndex += 1) {
+        uint32_t block = WriteIndex + offset;
+        if (!WriteEepromBlock((uint8_t)block, &gEepromImage[block * 8])) {
+            written = false;
+            break;
+        }
+
+        gEepromUnsettled[block] = false;
         sleep_us(200);
     }
 
-    return true;
+    if (!written && (gEepromSuspectCount == 0)) {
+        return EepromWriteFailed();
+    }
+
+    for (uint32_t pass = 0; pass < EEPROM_VERIFY_PASSES; pass += 1) {
+        bool whole = (gEepromSuspectCount != 0);
+        uint32_t first = whole ? 0 : offset;
+        uint32_t end = whole ? (gEepromSize / 8) : (offset + 64);
+        uint32_t differ[EEPROM_REPAIR_BLOCKS];
+        uint32_t count = 0;
+        bool rewritten = false;
+        for (uint32_t block = first; block < end; block += 1) {
+            uint8_t data[8];
+            const uint8_t *image = &gEepromImage[block * 8];
+            if (!ReadEepromBlock((uint8_t)block, data)) {
+                return EepromWriteFailed();
+            }
+
+            if (gEepromUnsettled[block] || (memcmp(data, image, sizeof(data)) == 0)) {
+                continue;
+            }
+
+            if ((block >= offset) && (block < (offset + 64))) {
+                rewritten = true;
+                if (!WriteEepromBlock((uint8_t)block, image)) {
+                    return EepromWriteFailed();
+                }
+
+                continue;
+            }
+
+            if ((count == EEPROM_REPAIR_BLOCKS) || !EepromBlockExplained(block, data, image)) {
+                return EepromWriteFailed();
+            }
+
+            differ[count] = block;
+            count += 1;
+        }
+
+        if ((count == 0) && !rewritten) {
+            gEepromImagePending = false;
+            gEepromSuspectCount = 0;
+            return written;
+        }
+
+        for (uint32_t i = 0; i < count; i += 1) {
+            if (!WriteEepromBlock((uint8_t)differ[i], &gEepromImage[differ[i] * 8])) {
+                return EepromWriteFailed();
+            }
+        }
+    }
+
+    return EepromWriteFailed();
 }
