@@ -25,6 +25,41 @@ static bool ejected = false;
 
 static void save_tracking_reset(void);
 
+// TinyUSB sets the sense to medium not present after every READ10 or
+// WRITE10 callback that returns -1, so the callbacks record the actual
+// cause here, and tud_msc_request_sense_cb() returns it to the host. The
+// record is cleared at the start of each command, so that a REQUEST SENSE
+// returns it only for the command that failed.
+static struct {
+  bool valid;
+  uint8_t key;
+  uint8_t asc;
+} rw_sense;
+
+// Records the sense for a failed read or write and returns -1.
+static int32_t rw_fail(uint8_t key, uint8_t asc)
+{
+  rw_sense.valid = true;
+  rw_sense.key = key;
+  rw_sense.asc = asc;
+  return -1;
+}
+
+// Additional sense codes.
+#define ASC_WRITE_ERROR       0x0C
+#define ASC_READ_ERROR        0x11
+#define ASC_LBA_OUT_OF_RANGE  0x21
+#define ASC_INVALID_FIELD     0x24
+#define ASC_WRITE_PROTECTED   0x27
+#define ASC_MEDIUM_NOT_PRESENT 0x3A
+
+// Failed reads and writes of the cart, writes to the ROM files, the
+// report and the clusters outside the files, and writes to a save file
+// that fails the checks of save_writable().
+#define READ_ERROR()      rw_fail(SCSI_SENSE_MEDIUM_ERROR, ASC_READ_ERROR)
+#define WRITE_ERROR()     rw_fail(SCSI_SENSE_MEDIUM_ERROR, ASC_WRITE_ERROR)
+#define WRITE_PROTECTED() rw_fail(SCSI_SENSE_DATA_PROTECT, ASC_WRITE_PROTECTED)
+
 #define CLUSTER_UP_SHIFT 0u
 #define CLUSTER_UP_MUL (1u << CLUSTER_UP_SHIFT)
 #define VOLUME_SIZE (CLUSTER_UP_MUL * 256u * 1024u * 1024u)
@@ -218,11 +253,29 @@ void tud_msc_inquiry_cb(uint8_t lun, uint8_t vendor_id[8], uint8_t product_id[16
   memcpy(product_rev, rev, strlen(rev));
 }
 
+// Invoked for REQUEST SENSE, with the sense set by TinyUSB in buffer.
+// After a failed READ10 or WRITE10, the sense from rw_fail() replaces the
+// medium not present that TinyUSB sets.
+int32_t tud_msc_request_sense_cb(uint8_t lun, void* buffer, uint16_t bufsize)
+{
+  (void) lun;
+  scsi_sense_fixed_resp_t *sense = (scsi_sense_fixed_resp_t *) buffer;
+  if (rw_sense.valid && (bufsize >= sizeof(*sense))) {
+    sense->sense_key = rw_sense.key;
+    sense->add_sense_code = rw_sense.asc;
+    sense->add_sense_qualifier = 0;
+  }
+
+  rw_sense.valid = false;
+  return (int32_t) sizeof(*sense);
+}
+
 // Invoked when received Test Unit Ready command.
 // return true allowing host to read/write this LUN e.g SD card inserted
 bool tud_msc_test_unit_ready_cb(uint8_t lun)
 {
   (void) lun;
+  rw_sense.valid = false;
 
   // RAM disk is ready until ejected
   if (ejected) {
@@ -239,6 +292,7 @@ bool tud_msc_test_unit_ready_cb(uint8_t lun)
 void tud_msc_capacity_cb(uint8_t lun, uint32_t* block_count, uint16_t* block_size)
 {
   (void) lun;
+  rw_sense.valid = false;
 
   // After an eject, a size of 0 makes TinyUSB fail the command with medium
   // not present, the same as TEST UNIT READY.
@@ -271,6 +325,7 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
 {
   (void) lun;
   (void) power_condition;
+  rw_sense.valid = false;
 
   if ( load_eject )
   {
@@ -404,12 +459,6 @@ static bool eeprom_read_sector(uint32_t cluster_offset, uint8_t *buf)
 
 static bool eeprom_write_sector(uint32_t cluster_offset, uint8_t *buf)
 {
-    // Without an EEPROM, the EEPROM files are not listed, and the clusters
-    // are marked bad.
-    if (gEepromSize == 0) {
-        return false;
-    }
-
     uint32_t address = cluster_offset * SECTOR_SIZE;
     if (address >= gEepromSize) {
         return true;
@@ -839,16 +888,21 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
 {
     (void)lun;
 
+    rw_sense.valid = false;
+
     // With CFG_TUD_MSC_EP_BUFSIZE equal to the sector size, each call fills
     // one whole sector of the volume.
-    if ((lba >= DISK_BLOCK_NUM) || (offset != 0) || (buf_size != SECTOR_SIZE)) {
-        return -1;
+    if (lba >= DISK_BLOCK_NUM) {
+        return rw_fail(SCSI_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
+    }
+
+    if ((offset != 0) || (buf_size != SECTOR_SIZE)) {
+        return rw_fail(SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
     }
 
     // After an eject, the drive reports that the medium is not present.
     if (ejected) {
-        tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3a, 0x00);
-        return -1;
+        return rw_fail(SCSI_SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT);
     }
 
     if (!lba) {
@@ -1058,7 +1112,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       }
                   } else if (cluster == EEPROMFLIP_CLUSTER_START) {
                       if (!eeprom_read_sector(cluster_offset, buf)) {
-                        return -1;
+                        return READ_ERROR();
                       }
                   } else if (cluster > CARTTEST_CLUSTER_START) {
                       // Past the last file. These clusters are marked bad.
@@ -1070,7 +1124,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         memset(buf, 0, SECTOR_SIZE);
                       } else if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, true)) {
-                          return -1;
+                          return READ_ERROR();
                         }
                       } else {
                         SRAMRead512B(address, (uint16_t*)buf, true);
@@ -1116,7 +1170,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         memset(buf, 0, SECTOR_SIZE);
                       } else if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, false)) {
-                          return -1;
+                          return READ_ERROR();
                         }
                       } else {
                         SRAMRead512B(address, (uint16_t*)buf, false);
@@ -1124,7 +1178,7 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
                       if (!eeprom_read_sector(cluster_offset, buf)) {
-                        return -1;
+                        return READ_ERROR();
                       }
                   }
                 }
@@ -1152,24 +1206,26 @@ bool tud_msc_is_writable_cb (uint8_t lun)
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t* buffer, uint32_t bufsize)
 {
   (void) lun;
+  rw_sense.valid = false;
 
   // After an eject, the drive reports that the medium is not present.
   if (ejected) {
-    tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3a, 0x00);
-    return -1;
+    return rw_fail(SCSI_SENSE_NOT_READY, ASC_MEDIUM_NOT_PRESENT);
   }
 
   status_led_write_activity();
 
   // out of ramdisk
-  if ( lba >= DISK_BLOCK_NUM ) return -1;
+  if ( lba >= DISK_BLOCK_NUM ) {
+    return rw_fail(SCSI_SENSE_ILLEGAL_REQUEST, ASC_LBA_OUT_OF_RANGE);
+  }
 
   // With CFG_TUD_MSC_EP_BUFSIZE equal to the sector size, each call carries
   // one whole sector. After a transfer that ends early, the rest of the
   // buffer still holds data of an earlier sector, so the write fails.
   static_assert(CFG_TUD_MSC_EP_BUFSIZE == SECTOR_SIZE, "");
   if ((offset != 0) || (bufsize != SECTOR_SIZE)) {
-    return -1;
+    return rw_fail(SCSI_SENSE_ILLEGAL_REQUEST, ASC_INVALID_FIELD);
   }
 
     if (!lba) {
@@ -1201,55 +1257,46 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                   // Lookup cluster by entry
                   // Only the save files are writable. Writes to the ROM
                   // files, the report and the bad clusters fail.
-                  if (cluster == CARTTEST_CLUSTER_START) {
-                        return -1;
-                  } else if (cluster == EEPROMFLIP_CLUSTER_START) {
-                      if (!save_writable(SAVE_EEP_FLIP) || !eeprom_write_sector(cluster_offset, buffer)) {
-                        return -1;
-                      }
-                  } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
-                      // Write SRAM/FRAM.
-                      uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-
-                      if (!save_writable(SAVE_FLA_FLIP)) {
-                        return -1;
-                      } else if (gFramPresent != 0) {
-                        if (!FlashRamWrite512B(address, buffer, true)) {
-                          return -1;
-                        }
-
-                      } else if (gSRAMPresent != 0) {
-                        address += 0x08000000;
-                        SRAMWrite512B(address, buffer, true);
-                      } else {
-                        return -1;
-                      }
-                  } else if (cluster >= Z64ROM_CLUSTER_START) {
-                      return -1;
-                  } else if (cluster >= N64ROM_CLUSTER_START) {
-                      return -1;
+                  enum save_file f;
+                  uint32_t first;
+                  if ((cluster == EEPROM_CLUSTER_START) && (gEepromSize != 0)) {
+                      f = SAVE_EEP;
+                      first = EEPROM_CLUSTER_START;
+                  } else if ((cluster == EEPROMFLIP_CLUSTER_START) && (gEepromSize != 0)) {
+                      f = SAVE_EEP_FLIP;
+                      first = EEPROMFLIP_CLUSTER_START;
                   } else if ((cluster >= FLASHRAM_CLUSTER_START) && (cluster < FLASHRAM_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
-                      // Write SRAM/FRAM.
-                      uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      if (!save_writable(SAVE_FLA)) {
-                        return -1;
-                      } else if (gFramPresent != 0) {
-                        if (!FlashRamWrite512B(address, buffer, false)) {
-                          return -1;
-                        }
-                      } else if (gSRAMPresent != 0) {
-                        address += 0x08000000;
-                        SRAMWrite512B(address, buffer, false);
-                      } else {
-                        return -1;
-                      }
-
-                  } else if (cluster == EEPROM_CLUSTER_START) {
-                      if (!save_writable(SAVE_EEP) || !eeprom_write_sector(cluster_offset, buffer)) {
-                        return -1;
-                      }
+                      f = SAVE_FLA;
+                      first = FLASHRAM_CLUSTER_START;
+                  } else if ((cluster >= FLASHRAMFLIP_CLUSTER_START) && (cluster < FLASHRAMFLIP_CLUSTER_START + (save_ram_size() / CLUSTER_SIZE))) {
+                      f = SAVE_FLA_FLIP;
+                      first = FLASHRAMFLIP_CLUSTER_START;
                   } else {
-                      return -1;
+                      return WRITE_PROTECTED();
+                  }
+
+                  if (!save_writable(f)) {
+                      return WRITE_PROTECTED();
+                  }
+
+                  bool written;
+                  if ((f == SAVE_EEP) || (f == SAVE_EEP_FLIP)) {
+                      written = eeprom_write_sector(cluster_offset, buffer);
+                  } else {
+                      // Write SRAM/FRAM. The flipped file holds the
+                      // halfwords in the other byte order.
+                      bool flip = (f == SAVE_FLA_FLIP);
+                      uint32_t address = ((cluster - first) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
+                      if (gFramPresent != 0) {
+                          written = FlashRamWrite512B(address, buffer, flip);
+                      } else {
+                          SRAMWrite512B(address, buffer, flip);
+                          written = true;
+                      }
+                  }
+
+                  if (!written) {
+                      return WRITE_ERROR();
                   }
                 }
             }
@@ -1265,6 +1312,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
 int32_t tud_msc_scsi_cb (uint8_t lun, uint8_t const scsi_cmd[16], void* buffer, uint16_t bufsize)
 {
   // read10 & write10 has their own callback and MUST not be handled here
+  rw_sense.valid = false;
 
   void const* response = NULL;
   int32_t resplen = 0;
