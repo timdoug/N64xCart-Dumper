@@ -89,35 +89,28 @@ void set_ad_output() {
 
 uint32_t CrcTable[256];
 bool TableBuilt = false;
-uint32_t si_crc32(const uint8_t *data, size_t size) {
-    unsigned n, k;
-    uint32_t c;
 
+// Adds one byte to a CRC-32. Start with 0xFFFFFFFF and invert the result.
+static uint32_t si_crc32_update(uint32_t c, uint8_t byte) {
     // No need to recompute the table on every invocation.
     if (TableBuilt == false) {
-        for (n = 0; n < 256; n++) {
-            c = (uint32_t) n;
-            for (k = 0; k < 8; k++) {
-                if (c & 1) {
-                    c = 0xEDB88320L ^ (c >> 1);
-                    
+        for (unsigned n = 0; n < 256; n++) {
+            uint32_t t = (uint32_t) n;
+            for (unsigned k = 0; k < 8; k++) {
+                if (t & 1) {
+                    t = 0xEDB88320L ^ (t >> 1);
                 } else {
-                    c = c >> 1;
+                    t = t >> 1;
                 }
-
-                CrcTable[n] = c;
             }
+
+            CrcTable[n] = t;
         }
 
         TableBuilt = true;
     }
 
-    c = 0L ^ 0xFFFFFFFF;
-    for (n = 0; n < size; n++) {
-        c = CrcTable[(c ^ data[n]) & 0xFF] ^ (c >> 8);
-    }
-
-  return c ^ 0xFFFFFFFF;
+    return CrcTable[(c ^ byte) & 0xFF] ^ (c >> 8);
 }
 
 // Number of halfwords compared when checking whether ROM data repeats.
@@ -510,7 +503,7 @@ void cartio_init()
     InitEeprom(N64_EEPROM_DAT);
     // Hide the EEPROM files if the info command succeeds but a read
     // fails. The failed read is reported in CartTest.txt.
-    uint8_t Buffer[512];
+    static uint8_t Buffer[512];
     if (!ReadEepromData(0, Buffer)) {
         gEepromReadFailed = (gEepromSize != 0);
         gEepromSize = 0;
@@ -546,13 +539,26 @@ void cartio_init()
         gGameCode[i] = read16();
     }
 
-    uint16_t buffer[0xFC0 / 2];
+    // CRCs of the IPL3 over the halfword-swapped bytes that read16()
+    // returns (low byte first) and over big-endian bytes. Both are computed
+    // while reading, so the IPL3 is not stored on the stack.
+    uint32_t crc = 0xFFFFFFFF;
+    uint32_t crc_z64 = 0xFFFFFFFF;
+    uint32_t crc_5101 = 0;
     for (uint i = 0; i < (0xFC0 / 2); i += 1) {
         set_address(CART_ADDRESS_START + 0x40 + (i * 2));
-        buffer[i] = read16();
+        uint16_t halfword = read16();
+        crc = si_crc32_update(crc, (uint8_t)(halfword & 0xFF));
+        crc = si_crc32_update(crc, (uint8_t)(halfword >> 8));
+        crc_z64 = si_crc32_update(crc_z64, (uint8_t)(halfword >> 8));
+        crc_z64 = si_crc32_update(crc_z64, (uint8_t)(halfword & 0xFF));
+        if (i == ((0xBC0 / 2) - 1)) {
+            crc_5101 = crc_z64 ^ 0xFFFFFFFF;
+        }
     }
 
-    uint32_t crc = si_crc32((uint8_t*)buffer, sizeof(buffer));
+    crc ^= 0xFFFFFFFF;
+    crc_z64 ^= 0xFFFFFFFF;
     switch (crc) {
     case CRC_NUS_6101:
         gCICName = "6101";
@@ -583,28 +589,22 @@ void cartio_init()
         gCICName = "6106";
     break;
 
+    // A 7101 cart carries the IPL3 of the 6102 and gives the 6102 CRC, so
+    // the source of CRC_NUS_7101 is unknown. If it is the CRC of the 7102
+    // IPL3 over swapped bytes, a 7102 cart matches it, so the CRC over
+    // big-endian bytes is checked here as well.
     case CRC_NUS_7101:
-        gCICName = "7101";
+        gCICName = (crc_z64 == CRC_Z64_7102) ? "7102" : "7101";
     break;
 
     default:
         gCICName = "Unknown";
     }
 
-    // A 7101 cart carries the IPL3 of the 6102 and gives the 6102 CRC, so
-    // the source of CRC_NUS_7101 is unknown. If it is the CRC of the 7102
-    // IPL3 over swapped bytes, a 7102 cart matches it, so the CRCs over
-    // big-endian bytes are computed after a match of CRC_NUS_7101 as well.
-    if ((strcmp(gCICName, "Unknown") == 0) || (crc == CRC_NUS_7101)) {
-        for (uint i = 0; i < (0xFC0 / 2); i += 1) {
-            buffer[i] = flip16(buffer[i]);
-        }
-
-        if (si_crc32((uint8_t*)buffer, 0xBC0) == CRC_Z64_5101) {
-            gCICName = "5101";
-        }
-
-        switch (si_crc32((uint8_t*)buffer, sizeof(buffer))) {
+    if ((strcmp(gCICName, "Unknown") == 0) && (crc_5101 == CRC_Z64_5101)) {
+        gCICName = "5101";
+    } else if (strcmp(gCICName, "Unknown") == 0) {
+        switch (crc_z64) {
         case CRC_Z64_7102:
             gCICName = "7102";
         break;
