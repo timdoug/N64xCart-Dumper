@@ -95,17 +95,17 @@ pio_sm_config config;
 uint piooffset;
 
 // Sends a command of length bytes and reads response_length bytes into
-// response. The command is sent up to EEPROM_ATTEMPTS times in all, until
-// the first response byte arrives. Returns false if the first byte never
+// response. The command is sent up to attempts times in all, until the
+// first response byte arrives. Returns false if the first byte never
 // arrives or a later byte times out.
-static bool __time_critical_func(EepromCommand)(const uint8_t *command, int length, uint8_t *response, int response_length)
+static bool __time_critical_func(EepromCommand)(const uint8_t *command, int length, uint8_t *response, int response_length, uint32_t attempts)
 {
     uint32_t result[8];
     int resultLen;
     convertToPio(command, length, result, &resultLen);
 
     uint32_t firstInput = 0xFFFFFFFF;
-    for (uint32_t attempt = 0; (attempt < EEPROM_ATTEMPTS) && (firstInput == 0xFFFFFFFF); attempt += 1) {
+    for (uint32_t attempt = 0; (attempt < attempts) && (firstInput == 0xFFFFFFFF); attempt += 1) {
         // pio_sm_init() also clears the FIFOs of any late response.
         pio_sm_set_enabled(pio, 0, false);
         pio_sm_init(pio, 0, piooffset + joybus_offset_outmode, &config);
@@ -163,7 +163,7 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     gEepromSize = 0;
     const uint8_t infoCommand[] = {0x00};
     uint8_t info[3];
-    if (EepromCommand(infoCommand, sizeof(infoCommand), info, sizeof(info)) && (info[0] == 0)) {
+    if (EepromCommand(infoCommand, sizeof(infoCommand), info, sizeof(info), EEPROM_ATTEMPTS) && (info[0] == 0)) {
         if (info[1] == 0x80) {
             // 4K Eeprom.
             ReadCount = 64;
@@ -185,7 +185,7 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
     // Read the eeprom.
     for (uint32_t ReadIndex = 0; ReadIndex < 64; ReadIndex += 1) {
         const uint8_t readCommand[] = {0x04, (uint8_t)(ReadIndex + offset)};
-        if (!EepromCommand(readCommand, sizeof(readCommand), &buffer[ReadIndex * 8], 8)) {
+        if (!EepromCommand(readCommand, sizeof(readCommand), &buffer[ReadIndex * 8], 8, EEPROM_ATTEMPTS)) {
             return false;
         }
 
@@ -195,20 +195,24 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
     return true;
 }
 
-static bool __time_critical_func(ReadEepromBlock)(uint8_t block, uint8_t *data)
-{
-    const uint8_t readCommand[] = {0x04, block};
-    sleep_us(200);
-    return EepromCommand(readCommand, sizeof(readCommand), data, 8);
-}
-
 // Sends the write command for one 8-byte block and waits for the write
 // cycle. On the 16 Kbit EEPROM of a Yoshi's Story cart, a write also
 // rewrites the other block of the 16-byte row, which keeps its contents
 // only if it was the last block read before the write command; otherwise
 // its byte 0 becomes 0xFF. The other block is therefore read just before
-// the write command. Returns false if a command fails or the reply is
-// 0x80 (busy).
+// the write command.
+//
+// The write command is sent once. If the reply is lost, the EEPROM may
+// have started the write cycle, so the next command is sent only after
+// EEPROM_WRITE_TIME_MS in either case. Returns false if the other block
+// cannot be read or the reply is 0x80 (busy).
+static bool __time_critical_func(ReadEepromBlock)(uint8_t block, uint8_t *data)
+{
+    const uint8_t readCommand[] = {0x04, block};
+    sleep_us(200);
+    return EepromCommand(readCommand, sizeof(readCommand), data, 8, EEPROM_ATTEMPTS);
+}
+
 static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *data)
 {
     const uint8_t otherCommand[] = {0x04, (uint8_t)(block ^ 1u)};
@@ -217,18 +221,15 @@ static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *
     memcpy(&writeCommand[2], data, 8);
 
     sleep_us(200);
-    if (!EepromCommand(otherCommand, sizeof(otherCommand), other, sizeof(other))) {
+    if (!EepromCommand(otherCommand, sizeof(otherCommand), other, sizeof(other), EEPROM_ATTEMPTS)) {
         return false;
     }
 
     sleep_us(200);
     uint8_t status;
-    if (!EepromCommand(writeCommand, sizeof(writeCommand), &status, 1)) {
-        return false;
-    }
-
+    bool replied = EepromCommand(writeCommand, sizeof(writeCommand), &status, 1, 1);
     sleep_ms(EEPROM_WRITE_TIME_MS);
-    return status == 0;
+    return !replied || (status == 0);
 }
 
 // Writes one 8-byte block and reads it back after the write cycle. A block
