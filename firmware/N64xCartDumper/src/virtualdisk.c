@@ -15,6 +15,7 @@
 #include "tusb.h"
 #include "n64cartinterface.h"
 #include "status_led.h"
+#include "virtualdisk.h"
 #include <ctype.h>
 
 #if CFG_TUD_MSC
@@ -239,8 +240,28 @@ void tud_msc_capacity_cb(uint8_t lun, uint32_t* block_count, uint16_t* block_siz
 {
   (void) lun;
 
+  // After an eject, a size of 0 makes TinyUSB fail the command with medium
+  // not present, the same as TEST UNIT READY.
+  if (ejected) {
+    *block_count = 0;
+    *block_size  = 0;
+    return;
+  }
+
   *block_count = DISK_BLOCK_NUM;
   *block_size  = DISK_BLOCK_SIZE;
+}
+
+void virtualdisk_mounted(void)
+{
+  // The volume can stay mounted on the host across a bus reset, with the
+  // directory and FAT cached, so the tracking of earlier writes is reset
+  // only after an eject.
+  if (ejected) {
+    save_tracking_reset();
+  }
+
+  ejected = false;
 }
 
 // Invoked when received Start Stop Unit command
@@ -262,6 +283,8 @@ bool tud_msc_start_stop_cb(uint8_t lun, uint8_t power_condition, bool start, boo
       if (ejected) {
         save_tracking_reset();
       }
+
+      ejected = false;
     }else
     {
       // unload disk storage, once any cached FlashRAM data is on the
@@ -822,6 +845,12 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
         return -1;
     }
 
+    // After an eject, the drive reports that the medium is not present.
+    if (ejected) {
+        tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3a, 0x00);
+        return -1;
+    }
+
     if (!lba) {
         memset(buf, 0, buf_size);
         uint8_t *ptable = buf + SECTOR_SIZE - 2 - 64;
@@ -1123,6 +1152,12 @@ bool tud_msc_is_writable_cb (uint8_t lun)
 int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t* buffer, uint32_t bufsize)
 {
   (void) lun;
+
+  // After an eject, the drive reports that the medium is not present.
+  if (ejected) {
+    tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3a, 0x00);
+    return -1;
+  }
 
   status_led_write_activity();
 

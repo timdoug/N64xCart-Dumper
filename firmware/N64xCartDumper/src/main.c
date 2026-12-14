@@ -14,6 +14,7 @@
 #include "tusb.h"
 #include "n64cartinterface.h"
 #include "status_led.h"
+#include "virtualdisk.h"
 
 //--------------------------------------------------------------------+
 // MACRO CONSTANT TYPEDEF PROTYPES
@@ -63,6 +64,7 @@ int main(void)
 void tud_mount_cb(void)
 {
   blink_interval_ms = BLINK_MOUNTED;
+  virtualdisk_mounted();
 }
 
 // Invoked when device is unmounted
