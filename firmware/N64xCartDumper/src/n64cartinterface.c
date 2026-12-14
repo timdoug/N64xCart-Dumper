@@ -872,7 +872,8 @@ static bool gFlashSectorDirty = false;
 static uint32_t gFlashLastWriteUs = 0;
 
 // Set for each page of the cached sector written by the host. The other
-// pages hold the data read from the cart.
+// pages hold the data read from the cart, and are copied from the image of
+// the whole FlashRAM before each write-back.
 static bool gFlashPageWritten[FLASHRAM_PAGES_PER_SECTOR];
 
 // Set when a write-back fails. Every later FlashRAM write then fails, so
@@ -880,6 +881,65 @@ static bool gFlashPageWritten[FLASHRAM_PAGES_PER_SECTOR];
 // from an eject or a SYNCHRONIZE CACHE writes the sector back.
 // cartio_task() does not retry the write-back.
 static bool gFlashFailed = false;
+
+// Number of times the whole FlashRAM is compared after a write-back.
+#define FLASHRAM_VERIFY_PASSES    4u
+
+// Largest number of pages of the cached sector, and of sectors of the
+// whole FlashRAM, written again from the image after one comparison. An
+// erase or program command with a bad page number changes one page or one
+// sector. A data bit that read wrong through the whole image read makes
+// many pages differ, and writing them from the image would spread the bad
+// bit over the save, so the comparison then fails without a command. See
+// also FlashRamPageExplained().
+#define FLASHRAM_REPAIR_PAGES     2u
+#define FLASHRAM_REPAIR_SECTORS   2u
+
+// Image of the whole FlashRAM, in the order the halfwords appear on the
+// cart bus. It is read before the first erase or program command and
+// holds the data of every write-back since then. With a bad bit in the
+// page number of an erase or program command, another page or a whole
+// other sector is changed, so after each write-back the whole FlashRAM is
+// compared with this image, and a sector that differs is written again
+// from it. gFlashCheckPending is set from the first command of a
+// write-back until a comparison matches, so that a flush with nothing
+// cached still runs the comparison after a failure. Without a command
+// since the last matching comparison, the cart still matches the image,
+// and the comparison is skipped.
+static uint16_t gFlashImage[(FLASHRAM_SECTOR_COUNT * FLASHRAM_SECTOR_SIZE) / 2u];
+static bool gFlashImageValid = false;
+static bool gFlashCheckPending = false;
+
+// A command with a bad bit in the page number leaves its own page as it
+// was. A command that changed its own page therefore went to the right
+// page: an erase of a page with a 0 bit that reads as blank afterwards,
+// or a program of a page with other data that reads back. The other
+// commands since the last matching comparison are recorded here, with
+// the page number and the programmed data. gFlashSuspectCount counts
+// past FLASHRAM_SUSPECTS, and FlashRamPageExplained() then returns false
+// for every page.
+#define FLASHRAM_SUSPECTS         8u
+static uint16_t gFlashSuspectPage[FLASHRAM_SUSPECTS];
+static bool gFlashSuspectErase[FLASHRAM_SUSPECTS];
+static uint16_t gFlashSuspectData[FLASHRAM_SUSPECTS][FLASHRAM_PAGE_HALFWORDS];
+static uint32_t gFlashSuspectCount = 0;
+
+// Records an erase, for data NULL, or a program of data, that did not take
+// effect at page.
+static void FlashRamSuspect(uint32_t page, const uint16_t *data)
+{
+    if (gFlashSuspectCount < FLASHRAM_SUSPECTS) {
+        gFlashSuspectPage[gFlashSuspectCount] = (uint16_t)page;
+        gFlashSuspectErase[gFlashSuspectCount] = (data == NULL);
+        if (data != NULL) {
+            memcpy(gFlashSuspectData[gFlashSuspectCount], data, FLASHRAM_PAGE_SIZE);
+        }
+    }
+
+    if (gFlashSuspectCount <= FLASHRAM_SUSPECTS) {
+        gFlashSuspectCount += 1;
+    }
+}
 
 static void FlashRamCommand(uint32_t command)
 {
@@ -903,20 +963,36 @@ static void FlashRamReadPage(uint32_t offset, uint16_t *dst)
     }
 }
 
-// Reads a page until two reads in a row match. Returns false if they
-// differ FLASHRAM_READ_ATTEMPTS times.
+// Returns true if the FlashRAM ID reads back after the status command.
+// Reads of an undriven bus give the low 16 bits of the address, the same
+// value for every halfword of a page, so two reads of a page match after
+// the contact is lost. The ID check after each page read shows that the
+// cart drove the bus.
+static bool FlashRamResponding(void)
+{
+    FlashRamCommand(0xE1000000);
+    set_address(SRAM_ADDRESS_START);
+    uint32_t id = (((uint32_t)read16()) << 16) | (read16());
+    return id == 0x11118001;
+}
+
+// Reads a page until two reads in a row match, each followed by a
+// matching ID. Returns false if they differ FLASHRAM_READ_ATTEMPTS times.
 static bool FlashRamReadPageChecked(uint32_t offset, uint16_t *dst)
 {
     uint16_t check[FLASHRAM_PAGE_HALFWORDS];
 
     FlashRamReadPage(offset, dst);
+    bool driven = FlashRamResponding();
     for (uint32_t attempt = 0; attempt < FLASHRAM_READ_ATTEMPTS; attempt += 1) {
         FlashRamReadPage(offset, check);
-        if (memcmp(check, dst, FLASHRAM_PAGE_SIZE) == 0) {
+        bool check_driven = FlashRamResponding();
+        if (driven && check_driven && (memcmp(check, dst, FLASHRAM_PAGE_SIZE) == 0)) {
             return true;
         }
 
         memcpy(dst, check, FLASHRAM_PAGE_SIZE);
+        driven = check_driven;
     }
 
     return false;
@@ -924,6 +1000,7 @@ static bool FlashRamReadPageChecked(uint32_t offset, uint16_t *dst)
 
 static bool FlashRamErasePage(uint32_t page)
 {
+    gFlashCheckPending = true;
     FlashRamCommand(0x4B000000 | page); // Set erase address.
     FlashRamCommand(0x78000000);        // Erase mode.
     FlashRamCommand(0xD2000000);        // Execute.
@@ -932,6 +1009,7 @@ static bool FlashRamErasePage(uint32_t page)
 
 static bool FlashRamProgramPage(uint32_t page, const uint16_t *src)
 {
+    gFlashCheckPending = true;
     FlashRamCommand(0xB4000000); // Write mode.
 
     // Fill the page buffer.
@@ -961,20 +1039,107 @@ static bool FlashRamRecheck(bool *rechecked)
     return FlashRamWaitReady(FLASHRAM_RECHECK_US);
 }
 
+// Returns true if pages a and b differ in one bit of the page number.
+static bool FlashRamOneBitAway(uint32_t a, uint32_t b)
+{
+    uint32_t x = a ^ b;
+    return (x != 0) && ((x & (x - 1u)) == 0) && (x < (FLASHRAM_SECTOR_COUNT * FLASHRAM_PAGES_PER_SECTOR));
+}
+
+// Returns true if page q, read from the cart as cart, which differs from
+// its image, can be the result of a recorded command that did not take
+// effect at its own page. An erase with a bad page number blanks the page
+// or the whole sector at the page number with one bit flipped, so a page
+// of all 0xFFFF counts if it is in such a sector. A program with a bad
+// page number clears bits of the page at the page number with one bit
+// flipped, so that page counts if it reads as its image ANDed with the
+// programmed data, or as that data after such an erase. A data bit that
+// read wrong through the image read gives other differences, which do not
+// count, so the comparison fails without writing the bad bit to the save.
+static bool FlashRamPageExplained(uint32_t q, const uint16_t *cart, const uint16_t *image)
+{
+    if (gFlashSuspectCount > FLASHRAM_SUSPECTS) {
+        return false;
+    }
+
+    bool erased = false;
+    for (uint32_t n = 0; n < gFlashSuspectCount; n += 1) {
+        if (!gFlashSuspectErase[n]) {
+            continue;
+        }
+
+        for (uint32_t bit = 0; (1u << bit) < (FLASHRAM_SECTOR_COUNT * FLASHRAM_PAGES_PER_SECTOR); bit += 1) {
+            uint32_t target = gFlashSuspectPage[n] ^ (1u << bit);
+            if ((target / FLASHRAM_PAGES_PER_SECTOR) == (q / FLASHRAM_PAGES_PER_SECTOR)) {
+                erased = true;
+            }
+        }
+    }
+
+    bool blank = true;
+    for (uint32_t i = 0; (i < FLASHRAM_PAGE_HALFWORDS) && blank; i += 1) {
+        blank = (cart[i] == 0xFFFF);
+    }
+
+    if (erased && blank) {
+        return true;
+    }
+
+    for (uint32_t n = 0; n < gFlashSuspectCount; n += 1) {
+        if (gFlashSuspectErase[n] || !FlashRamOneBitAway(gFlashSuspectPage[n], q)) {
+            continue;
+        }
+
+        const uint16_t *data = gFlashSuspectData[n];
+        bool anded = true;
+        bool replaced = erased;
+        for (uint32_t i = 0; (i < FLASHRAM_PAGE_HALFWORDS) && (anded || replaced); i += 1) {
+            anded = anded && (cart[i] == (image[i] & data[i]));
+            replaced = replaced && (cart[i] == data[i]);
+        }
+
+        if (anded || replaced) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Returns true if the page at offset reads as blank.
+static bool FlashRamPageBlank(uint32_t offset)
+{
+    uint16_t page[FLASHRAM_PAGE_HALFWORDS];
+    if (!FlashRamReadPageChecked(offset, page)) {
+        return false;
+    }
+
+    for (uint32_t i = 0; i < FLASHRAM_PAGE_HALFWORDS; i += 1) {
+        if (page[i] != 0xFFFF) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // Writes the cached sector back.
 //
 // A sector-sized erase blanks the pages the host did not write, and the
-// program pass writes them back from the cache. A wrong read while the
-// sector was loaded would then be programmed into the cart. Before
-// anything is erased, every page the host did not write is therefore read
-// again and compared with the cache. The cached copy and the new read come
-// from separate reads, each repeated until two reads matched, so on a
-// mismatch the page is read a third time. If that read matches the cached
-// copy, the new read is taken as wrong, and the page counts as unchanged.
-// Otherwise the write-back fails without changing the cart. If the third
-// read matches the new read, that data replaces the cached copy, so that
-// reads of the save return the data on the cart. The next write-back
-// compares the pages again.
+// program pass writes them back from the cache. Before anything is
+// erased, every page the host did not write is read again and compared
+// with the image of the whole FlashRAM. A page that differs is read a
+// second time, each read repeated until two reads match. If the second
+// read matches the image, the first is taken as wrong, and the page counts
+// as unchanged. If it matches the first, the cart differs from the image,
+// for example after a program command with a bad bit in the page number,
+// and the page is marked as written by the host, so that it is written
+// again from the image. Otherwise, if the difference does not count for
+// FlashRamPageExplained(), or if more than FLASHRAM_REPAIR_PAGES pages
+// differ, the write-back fails without changing the cart or the cache.
+// After the check, the pages the host did not write are copied from the
+// image into the cache, so that the image and not a later read of the
+// cart is the reference for them.
 //
 // A page written by the host is erased first when the cached copy of the
 // page sets a bit that is 0 in the flash. The program pass compares each
@@ -1008,9 +1173,11 @@ static bool FlashRamWriteBackSector(bool *erased_out)
     bool ok = true;
     *erased_out = false;
 
-    bool unchanged = true;
+    const uint16_t *image = &gFlashImage[gFlashSectorNumber * (FLASHRAM_SECTOR_SIZE / 2u)];
+    uint32_t differ[FLASHRAM_REPAIR_PAGES];
+    uint32_t count = 0;
     for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
-        uint16_t *cached = &gFlashSector[p * FLASHRAM_PAGE_HALFWORDS];
+        const uint16_t *reference = &image[p * FLASHRAM_PAGE_HALFWORDS];
         if (gFlashPageWritten[p]) {
             continue;
         }
@@ -1019,7 +1186,7 @@ static bool FlashRamWriteBackSector(bool *erased_out)
             return false;
         }
 
-        if (memcmp(page, cached, FLASHRAM_PAGE_SIZE) == 0) {
+        if (memcmp(page, reference, FLASHRAM_PAGE_SIZE) == 0) {
             continue;
         }
 
@@ -1028,19 +1195,27 @@ static bool FlashRamWriteBackSector(bool *erased_out)
             return false;
         }
 
-        if (memcmp(again, cached, FLASHRAM_PAGE_SIZE) == 0) {
+        if (memcmp(again, reference, FLASHRAM_PAGE_SIZE) == 0) {
             continue;
         }
 
-        if (memcmp(again, page, FLASHRAM_PAGE_SIZE) == 0) {
-            memcpy(cached, page, FLASHRAM_PAGE_SIZE);
+        if ((memcmp(again, page, FLASHRAM_PAGE_SIZE) != 0) || (count == FLASHRAM_REPAIR_PAGES) ||
+            !FlashRamPageExplained(first_page + p, page, reference)) {
+            return false;
         }
 
-        unchanged = false;
+        differ[count] = p;
+        count += 1;
     }
 
-    if (!unchanged) {
-        return false;
+    for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+        if (!gFlashPageWritten[p]) {
+            memcpy(&gFlashSector[p * FLASHRAM_PAGE_HALFWORDS], &image[p * FLASHRAM_PAGE_HALFWORDS], FLASHRAM_PAGE_SIZE);
+        }
+    }
+
+    for (uint32_t i = 0; i < count; i += 1) {
+        gFlashPageWritten[differ[i]] = true;
     }
 
     for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
@@ -1051,8 +1226,12 @@ static bool FlashRamWriteBackSector(bool *erased_out)
 
         // After an erase, a page that cannot be read is erased too. The
         // cache holds every page of the sector, so the erase is safe.
+        // If the page was read before the erase, it has a 0 bit, and a
+        // blank page after the erase means that the erase went to this
+        // page. Any other erase is recorded by FlashRamSuspect().
         bool erase;
-        if (FlashRamReadPageChecked((first_page + p) * FLASHRAM_PAGE_SIZE, page)) {
+        bool known = FlashRamReadPageChecked((first_page + p) * FLASHRAM_PAGE_SIZE, page);
+        if (known) {
             erase = false;
             for (uint32_t i = 0; (i < FLASHRAM_PAGE_HALFWORDS) && !erase; i += 1) {
                 erase = (cached[i] & page[i]) != cached[i];
@@ -1067,7 +1246,12 @@ static bool FlashRamWriteBackSector(bool *erased_out)
             // A timed-out erase may have erased the sector too.
             erased = true;
             *erased_out = true;
-            if (!FlashRamErasePage(first_page + p) && !FlashRamRecheck(&rechecked)) {
+            bool done = FlashRamErasePage(first_page + p) || FlashRamRecheck(&rechecked);
+            if (!done || !known || !FlashRamPageBlank((first_page + p) * FLASHRAM_PAGE_SIZE)) {
+                FlashRamSuspect(first_page + p, NULL);
+            }
+
+            if (!done) {
                 return false;
             }
         }
@@ -1089,12 +1273,21 @@ static bool FlashRamWriteBackSector(bool *erased_out)
             return false;
         }
 
+        // If the page read differently before the program and as the
+        // cached data after it, the program went to this page. Any other
+        // program is recorded by FlashRamSuspect().
         if (!FlashRamProgramPage(first_page + p, cached) && !FlashRamRecheck(&rechecked)) {
+            FlashRamSuspect(first_page + p, cached);
             return false;
         }
 
-        if (!FlashRamReadPageChecked(offset, page) ||
-            (memcmp(page, cached, FLASHRAM_PAGE_SIZE) != 0)) {
+        bool verified = FlashRamReadPageChecked(offset, page) &&
+            (memcmp(page, cached, FLASHRAM_PAGE_SIZE) == 0);
+        if (!verified || !readable) {
+            FlashRamSuspect(first_page + p, cached);
+        }
+
+        if (!verified) {
             ok = false;
         }
     }
@@ -1102,21 +1295,52 @@ static bool FlashRamWriteBackSector(bool *erased_out)
     return ok;
 }
 
-// After a failure, the sector stays cached and dirty, so that reads of the
-// save file return the data the host wrote, and a later flush from an
-// eject or a SYNCHRONIZE CACHE writes it back again. If an erase was sent,
-// the cart may hold any mix of old, blank and new pages, and every page of
-// the cache is then marked as written by the host, so that the next
-// write-back rewrites the whole sector from the cache.
-bool FlashRamFlush(void)
+// Reads the whole FlashRAM into gFlashImage until two passes in a row
+// match. Each page of a pass is read until two reads match, but two
+// matching bad reads of a page would put wrong data in the image, and the
+// comparison after a write-back would then write it to the cart.
+static bool FlashRamReadImage(void)
 {
-    if (!gFlashSectorDirty) {
-        return true;
+    uint16_t page[FLASHRAM_PAGE_HALFWORDS];
+    const uint32_t pages = FLASHRAM_SECTOR_COUNT * FLASHRAM_PAGES_PER_SECTOR;
+    for (uint32_t p = 0; p < pages; p += 1) {
+        if (!FlashRamReadPageChecked(p * FLASHRAM_PAGE_SIZE, &gFlashImage[p * FLASHRAM_PAGE_HALFWORDS])) {
+            return false;
+        }
     }
 
+    for (uint32_t attempt = 0; attempt < FLASHRAM_READ_ATTEMPTS; attempt += 1) {
+        bool matches = true;
+        for (uint32_t p = 0; p < pages; p += 1) {
+            uint16_t *image = &gFlashImage[p * FLASHRAM_PAGE_HALFWORDS];
+            if (!FlashRamReadPageChecked(p * FLASHRAM_PAGE_SIZE, page)) {
+                return false;
+            }
+
+            if (memcmp(page, image, FLASHRAM_PAGE_SIZE) != 0) {
+                memcpy(image, page, FLASHRAM_PAGE_SIZE);
+                matches = false;
+            }
+        }
+
+        if (matches) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Writes the cached sector back, and on success copies it into the image
+// and marks it clean.
+static bool FlashRamWriteBackCached(void)
+{
     bool erased;
     if (!FlashRamWriteBackSector(&erased)) {
-        gFlashFailed = true;
+        // If an erase was sent, the cart may hold any mix of old, blank
+        // and new pages, and every page of the cache is then marked as
+        // written by the host, so that the next write-back rewrites the
+        // whole sector from the cache.
         if (erased) {
             for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
                 gFlashPageWritten[p] = true;
@@ -1128,12 +1352,117 @@ bool FlashRamFlush(void)
 
     // The whole cached sector now matches the cart, so the next write-back
     // checks every page again except the ones written after this point.
-    gFlashFailed = false;
+    memcpy(&gFlashImage[gFlashSectorNumber * (FLASHRAM_SECTOR_SIZE / 2u)], gFlashSector, FLASHRAM_SECTOR_SIZE);
     gFlashSectorDirty = false;
     for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
         gFlashPageWritten[p] = false;
     }
 
+    return true;
+}
+
+// Compares the whole FlashRAM with the image. A sector that differs is
+// loaded into the cache from the image with every page marked as written,
+// and written back. The comparison is repeated up to
+// FLASHRAM_VERIFY_PASSES times. A page that cannot be read fails the
+// comparison without changing the cart, so that a bad contact does not
+// cause an erase. If more than FLASHRAM_REPAIR_SECTORS sectors differ, or
+// a page differs in a way that does not count for
+// FlashRamPageExplained(), the comparison fails without a command. A
+// failed write-back leaves that sector cached, so that the next flush
+// writes it back again.
+static bool FlashRamCheckImage(void)
+{
+    uint16_t page[FLASHRAM_PAGE_HALFWORDS];
+    for (uint32_t pass = 0; pass < FLASHRAM_VERIFY_PASSES; pass += 1) {
+        uint32_t differ[FLASHRAM_REPAIR_SECTORS];
+        uint32_t count = 0;
+        for (uint32_t sector = 0; sector < FLASHRAM_SECTOR_COUNT; sector += 1) {
+            const uint16_t *image = &gFlashImage[sector * (FLASHRAM_SECTOR_SIZE / 2u)];
+            bool sector_matches = true;
+            for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+                const uint16_t *reference = &image[p * FLASHRAM_PAGE_HALFWORDS];
+                uint32_t offset = (sector * FLASHRAM_SECTOR_SIZE) + (p * FLASHRAM_PAGE_SIZE);
+                if (!FlashRamReadPageChecked(offset, page)) {
+                    return false;
+                }
+
+                if (memcmp(page, reference, FLASHRAM_PAGE_SIZE) != 0) {
+                    if (!FlashRamPageExplained((sector * FLASHRAM_PAGES_PER_SECTOR) + p, page, reference)) {
+                        return false;
+                    }
+
+                    sector_matches = false;
+                }
+            }
+
+            if (sector_matches) {
+                continue;
+            }
+
+            if (count == FLASHRAM_REPAIR_SECTORS) {
+                return false;
+            }
+
+            differ[count] = sector;
+            count += 1;
+        }
+
+        if (count == 0) {
+            return true;
+        }
+
+        for (uint32_t i = 0; i < count; i += 1) {
+            // The cache holds a sector that matches the cart, so it can be
+            // replaced.
+            memcpy(gFlashSector, &gFlashImage[differ[i] * (FLASHRAM_SECTOR_SIZE / 2u)], FLASHRAM_SECTOR_SIZE);
+            gFlashSectorNumber = differ[i];
+            gFlashSectorDirty = true;
+            for (uint32_t p = 0; p < FLASHRAM_PAGES_PER_SECTOR; p += 1) {
+                gFlashPageWritten[p] = true;
+            }
+
+            if (!FlashRamWriteBackCached()) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+// After a failure, the sector stays cached and dirty, so that reads of the
+// save file return the data the host wrote, and a later flush from an
+// eject or a SYNCHRONIZE CACHE writes it back again, and compares the
+// whole FlashRAM again.
+bool FlashRamFlush(void)
+{
+    if (gFlashSectorDirty) {
+        if (!gFlashImageValid) {
+            if (!FlashRamReadImage()) {
+                gFlashFailed = true;
+                return false;
+            }
+
+            gFlashImageValid = true;
+        }
+
+        if (!FlashRamWriteBackCached()) {
+            gFlashFailed = true;
+            return false;
+        }
+    }
+
+    // Without a command since the last matching comparison, the cart
+    // still matches the image.
+    if (gFlashCheckPending && !FlashRamCheckImage()) {
+        gFlashFailed = true;
+        return false;
+    }
+
+    gFlashCheckPending = false;
+    gFlashSuspectCount = 0;
+    gFlashFailed = false;
     return true;
 }
 
@@ -1547,9 +1876,16 @@ bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip)
         uint16_t *dst = &buffer[x * FLASHRAM_PAGE_HALFWORDS];
 
         // Pages of the cached sector come from the cache, which holds
-        // writes not yet written back.
+        // writes not yet written back. After a command that did not take
+        // effect at its own page, the other sectors of the cart may differ
+        // from the image, which holds the data of every write-back, so
+        // the other pages come from the image. Commands that took effect
+        // changed only their own pages, and the other pages then come from
+        // the cart.
         if (sector == gFlashSectorNumber) {
             memcpy(dst, &gFlashSector[(offset % FLASHRAM_SECTOR_SIZE) / 2u], FLASHRAM_PAGE_SIZE);
+        } else if (gFlashSuspectCount > 0) {
+            memcpy(dst, &gFlashImage[offset / 2u], FLASHRAM_PAGE_SIZE);
         } else if (!FlashRamReadPageChecked(offset, dst)) {
             return false;
         }
