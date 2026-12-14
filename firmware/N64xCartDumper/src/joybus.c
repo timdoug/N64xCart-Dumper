@@ -33,6 +33,9 @@
 #define EEPROM_WRITE_ATTEMPTS 4
 #define EEPROM_WRITE_TIME_MS 15
 
+// Number of times a block read is repeated until two reads in a row match.
+#define EEPROM_READ_ATTEMPTS 4
+
 uint32_t ReadCount = 0;
 uint32_t gEepromSize = 0;
 
@@ -176,20 +179,43 @@ void __time_critical_func(InitEeprom)(uint dataPin)
     }
 }
 
+// Reads one 8-byte block until two reads in a row match. Returns false if
+// a read fails, or if the reads differ EEPROM_READ_ATTEMPTS times.
+static bool __time_critical_func(ReadEepromBlock)(uint8_t block, uint8_t *data)
+{
+    const uint8_t readCommand[] = {0x04, block};
+    uint8_t check[8];
+    sleep_us(200);
+    if (!EepromCommand(readCommand, sizeof(readCommand), data, 8, EEPROM_ATTEMPTS)) {
+        return false;
+    }
+
+    for (uint32_t attempt = 0; attempt < EEPROM_READ_ATTEMPTS; attempt += 1) {
+        sleep_us(200);
+        if (!EepromCommand(readCommand, sizeof(readCommand), check, sizeof(check), EEPROM_ATTEMPTS)) {
+            return false;
+        }
+
+        if (memcmp(check, data, sizeof(check)) == 0) {
+            return true;
+        }
+
+        memcpy(data, check, sizeof(check));
+    }
+
+    return false;
+}
+
 bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
 {
     if (gEepromSize == 0) {
         return false;
     }
 
-    // Read the eeprom.
     for (uint32_t ReadIndex = 0; ReadIndex < 64; ReadIndex += 1) {
-        const uint8_t readCommand[] = {0x04, (uint8_t)(ReadIndex + offset)};
-        if (!EepromCommand(readCommand, sizeof(readCommand), &buffer[ReadIndex * 8], 8, EEPROM_ATTEMPTS)) {
+        if (!ReadEepromBlock((uint8_t)(ReadIndex + offset), &buffer[ReadIndex * 8])) {
             return false;
         }
-
-        sleep_us(200);
     }
 
     return true;
@@ -206,13 +232,6 @@ bool __time_critical_func(ReadEepromData)(uint32_t offset, uint8_t *buffer)
 // have started the write cycle, so the next command is sent only after
 // EEPROM_WRITE_TIME_MS in either case. Returns false if the other block
 // cannot be read or the reply is 0x80 (busy).
-static bool __time_critical_func(ReadEepromBlock)(uint8_t block, uint8_t *data)
-{
-    const uint8_t readCommand[] = {0x04, block};
-    sleep_us(200);
-    return EepromCommand(readCommand, sizeof(readCommand), data, 8, EEPROM_ATTEMPTS);
-}
-
 static bool __time_critical_func(SendEepromWrite)(uint8_t block, const uint8_t *data)
 {
     const uint8_t otherCommand[] = {0x04, (uint8_t)(block ^ 1u)};
