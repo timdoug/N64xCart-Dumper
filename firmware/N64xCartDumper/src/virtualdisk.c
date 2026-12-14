@@ -1108,9 +1108,14 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
   // out of ramdisk
   if ( lba >= DISK_BLOCK_NUM ) return -1;
 
-  (void)lun;
-    (void)offset;
-    assert(offset == 0);
+  // With CFG_TUD_MSC_EP_BUFSIZE equal to the sector size, each call carries
+  // one whole sector. After a transfer that ends early, the rest of the
+  // buffer still holds data of an earlier sector, so the write fails.
+  static_assert(CFG_TUD_MSC_EP_BUFSIZE == SECTOR_SIZE, "");
+  if ((offset != 0) || (bufsize != SECTOR_SIZE)) {
+    return -1;
+  }
+
     if (!lba) {
        return 512; // Not writable.
     }
