@@ -227,13 +227,16 @@ enum save_head {
 // and addressed in halfwords, so the separate read returns the third
 // halfword of the burst. Any other result is contradictory, for example a
 // burst read while the contact was lost, and gives SAVE_HEAD_UNSTABLE.
-static enum save_head ReadSaveHeadOnce(uint32_t *head)
+// *bytes is set if the separate read matched only the second halfword.
+// The save is then addressed in bytes.
+static enum save_head ReadSaveHeadOnce(uint32_t *head, bool *bytes)
 {
     set_address(SRAM_ADDRESS_START);
     *head = (((uint32_t)read16()) << 16) | (read16());
     uint16_t third = read16();
     set_address(SRAM_ADDRESS_START + 2);
     uint16_t separate = read16();
+    *bytes = ((uint16_t)*head == separate) && (third != separate);
     if ((*head == 0) && (third == 0) && (separate == 0x0002)) {
         return SAVE_HEAD_OPEN_BUS;
     }
@@ -246,13 +249,14 @@ static enum save_head ReadSaveHeadOnce(uint32_t *head)
 }
 
 // Reads the first 4 bytes of SRAM until two reads in a row give the same
-// data or the same undriven bus result.
-static enum save_head ReadSaveHead(uint32_t *head)
+// data or the same undriven bus result. *bytes is set as in
+// ReadSaveHeadOnce() for the last read.
+static enum save_head ReadSaveHead(uint32_t *head, bool *bytes)
 {
-    enum save_head state = ReadSaveHeadOnce(head);
+    enum save_head state = ReadSaveHeadOnce(head, bytes);
     for (uint32_t attempt = 0; attempt < SRAM_RESTORE_ATTEMPTS; attempt += 1) {
         uint32_t check;
-        enum save_head check_state = ReadSaveHeadOnce(&check);
+        enum save_head check_state = ReadSaveHeadOnce(&check, bytes);
         if ((check_state != SAVE_HEAD_UNSTABLE) && (check_state == state) && (check == *head)) {
             return state;
         }
@@ -290,7 +294,7 @@ static bool ReadProbeWords(uint32_t words[2])
 static bool RestoreSaveHead(uint32_t head)
 {
     for (uint32_t attempt = 0; attempt < SRAM_RESTORE_ATTEMPTS; attempt += 1) {
-        // Twice for the same reason as in SRAMWrite512B.
+        // Twice for the same reason as in SRAMWriteHalfwords().
         for (uint32_t i = 0; i < 2; i += 1) {
             set_address(SRAM_ADDRESS_START);
             busy_wait_at_least_cycles(READ_LOW_DELAY_NS * 2);
@@ -298,13 +302,18 @@ static bool RestoreSaveHead(uint32_t head)
         }
 
         uint32_t check;
-        if ((ReadSaveHead(&check) == SAVE_HEAD_DATA) && (check == head)) {
+        bool bytes;
+        if ((ReadSaveHead(&check, &bytes) == SAVE_HEAD_DATA) && (check == head)) {
             return true;
         }
     }
 
     return false;
 }
+
+static bool SRAMReadImage(void);
+static bool SRAMImageHolds(uint32_t head);
+static bool SRAMCheckProbe(uint32_t head);
 
 void cartio_init()
 {
@@ -422,8 +431,31 @@ void cartio_init()
     // answer would be unknown. The open bus check below tells a cart
     // without save RAM from one that answers later.
     uint32_t SaveHead;
-    enum save_head SaveHeadState = ReadSaveHead(&SaveHead);
+    bool SaveBytes;
+    enum save_head SaveHeadState = ReadSaveHead(&SaveHead, &SaveBytes);
     gSaveHead = SaveHead;
+
+    // With a bad bit in the address of the probe, the probe lands in
+    // another part of an SRAM, so the whole save is read before the probe
+    // and compared after the restore by SRAMCheckProbe(). The image must
+    // hold the first 4 bytes read above. If it does not, one of the reads
+    // is wrong, the restore could write wrong bytes, and the probe is
+    // skipped. A FlashRAM of type 0x1E is addressed in halfwords, so the
+    // separate read of each block of the image read gives other data, and
+    // the image read fails. The probe then still runs, and the save is
+    // read-only if the cart reads as an SRAM after it. If the separate
+    // read of the head matched only the second halfword, the save is
+    // addressed in bytes, the cart is not of type 0x1E, and a failed image
+    // read also skips the probe.
+    bool SaveImage = false;
+    if (SaveHeadState == SAVE_HEAD_DATA) {
+        bool ImageRead = SRAMReadImage();
+        SaveImage = ImageRead && SRAMImageHolds(SaveHead);
+        if ((ImageRead && !SaveImage) || (!ImageRead && SaveBytes)) {
+            SaveHeadState = SAVE_HEAD_UNSTABLE;
+        }
+    }
+
     if (SaveHeadState == SAVE_HEAD_UNSTABLE) {
         gSaveRamUnstable = true;
         gSRAMPresent = false;
@@ -443,7 +475,7 @@ void cartio_init()
             // and the restore cannot be verified on it.
             gProbeUnstable = true;
             gSRAMPresent = false;
-            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead);
+            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead) || !SaveImage || !SRAMCheckProbe(SaveHead);
         } else if ((readarr[0] == 0x11118001) &&
             (    (gFlashType == 0x1E)
               || (gFlashType == 0x1D)
@@ -467,8 +499,10 @@ void cartio_init()
             // probe does not show whether it did: if the contact drops
             // after the probe write, the read returns the undriven bus
             // value 0x00000000, the same as save data of 0x00000000. The
-            // save is read-only if the original bytes do not read back.
-            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead);
+            // whole SRAM is then compared with the image read before the
+            // probe. The save is read-only if the original bytes do not
+            // read back or the comparison fails.
+            gSRAMRestoreFailed = !RestoreSaveHead(SaveHead) || !SaveImage || !SRAMCheckProbe(SaveHead);
         }
     }
 
@@ -1070,20 +1104,53 @@ void cartio_task(void)
     }
 }
 
-void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)
+// Number of times a 512-byte SRAM read or write is repeated: a read until
+// two reads in a row match, and a write until it reads back.
+#define SRAM_ATTEMPTS 4u
+
+// Reads 256 halfwords from the cart bus at address, then the second
+// halfword again with its own address. Reads of an undriven bus give the
+// low 16 bits of the address set before the read, the same value for the
+// whole burst, so the second read differs from the burst. Returns false
+// if it does, for example after the contact is lost.
+static bool SRAMReadHalfwords(uint32_t address, uint16_t *dst)
+{
+    set_address(address);
+    for (uint32_t i = 0; i < 256; i += 1) {
+        dst[i] = read16();
+    }
+
+    set_address(address + 2);
+    return read16() == dst[1];
+}
+
+// Reads 256 halfwords until two reads in a row match. Returns false if
+// they differ SRAM_ATTEMPTS times.
+static bool SRAMReadHalfwordsChecked(uint32_t address, uint16_t *dst)
+{
+    // Static, to keep the stack within PICO_STACK_SIZE.
+    static uint16_t check[256];
+
+    bool driven = SRAMReadHalfwords(address, dst);
+    for (uint32_t attempt = 0; attempt < SRAM_ATTEMPTS; attempt += 1) {
+        bool check_driven = SRAMReadHalfwords(address, check);
+        if (driven && check_driven && (memcmp(check, dst, sizeof(check)) == 0)) {
+            return true;
+        }
+
+        memcpy(dst, check, sizeof(check));
+        driven = check_driven;
+    }
+
+    return false;
+}
+
+static void SRAMWriteHalfwords(uint32_t address, const uint16_t *src)
 {
     set_address(address);
     busy_wait_at_least_cycles(READ_LOW_DELAY_NS * 2);
     for (uint32_t i = 0; i < 256; i += 1) {
-        uint32_t temp[3];
-        temp[0] = buffer[i * 2];
-        temp[1] = buffer[i * 2 + 1];
-        temp[2] = temp[0] | temp[1] << 8;
-        if (flip != false) {
-            temp[2] = flip16((uint16_t)temp[2]);
-        }
-
-        write16((uint16_t)temp[2]);
+        write16(src[i]);
         busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
     }
 
@@ -1091,17 +1158,277 @@ void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)
     set_address(address);
     busy_wait_at_least_cycles(READ_LOW_DELAY_NS * 2);
     for (uint32_t i = 0; i < 2; i += 1) {
-        uint32_t temp[3];
-        temp[0] = buffer[i * 2];
-        temp[1] = buffer[i * 2 + 1];
-        temp[2] = temp[0] | temp[1] << 8;
-        if (flip != false) {
-            temp[2] = flip16((uint16_t)temp[2]);
-        }
-
-        write16((uint16_t)temp[2]);
+        write16(src[i]);
         busy_wait_at_least_cycles(READ_LOW_DELAY_NS);
     }
+}
+
+// Size of the SRAM save, and number of times the whole SRAM is compared
+// after a write.
+#define SRAM_SIZE            (32u * 1024u)
+#define SRAM_VERIFY_PASSES   4u
+
+// Largest number of 512-byte blocks written again after one comparison.
+// A write burst with a bad address bit spans at most 2 blocks.
+#define SRAM_REPAIR_BLOCKS   2u
+
+// Largest number of halfwords written again after the FlashRAM probe at
+// power-up: the probe and the restore of the first 4 bytes each write 2.
+#define SRAM_PROBE_HALFWORDS 4u
+
+// Image of the whole SRAM. It is read before the first write and holds
+// the data of every write since then. gSramWrittenBlocks has a bit set for
+// each 512-byte block written since the last matching comparison.
+// gSramUnsettled has a bit set for each block whose last write never read
+// back, so that the cart may hold the old or the new data in it.
+static uint16_t gSramImage[SRAM_SIZE / 2u];
+static bool gSramImageValid = false;
+static uint64_t gSramWrittenBlocks = 0;
+static uint64_t gSramUnsettled = 0;
+
+static bool SRAMImageHolds(uint32_t head)
+{
+    return (gSramImage[0] == (uint16_t)(head >> 16)) && (gSramImage[1] == (uint16_t)head);
+}
+
+// Returns true if x is 0 or has a single bit set.
+static bool SRAMAtMostOneBit(uint32_t x)
+{
+    return (x & (x - 1u)) == 0;
+}
+
+// Returns true if value at halfword index h can come from a write burst of
+// a block written since the last matching comparison, with one bad bit in
+// the address. The SRAM decodes the low 15 address bits, so the burst then
+// starts at the block offset with one of bits 1 to 14 flipped, and wraps
+// at the end of the save.
+static bool SRAMHalfwordExplained(uint32_t h, uint16_t value)
+{
+    for (uint32_t b = 0; b < (SRAM_SIZE / 512u); b += 1) {
+        if ((gSramWrittenBlocks & (1ull << b)) == 0) {
+            continue;
+        }
+
+        for (uint32_t bit = 1; bit < 15; bit += 1) {
+            uint32_t start = ((b * 512u) ^ (1u << bit)) & (SRAM_SIZE - 1u);
+            uint32_t i = (((h * 2u) - start) & (SRAM_SIZE - 1u)) / 2u;
+            if ((i < 256u) && (value == gSramImage[(b * 256u) + i])) {
+                return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+// Reads the whole SRAM into gSramImage until two passes in a row match.
+// Each block of a pass is read until two reads match, but two matching
+// bad reads of a block would put wrong data in the image, and the
+// comparison after a write would then write it to the cart.
+static bool SRAMReadImage(void)
+{
+    gSramUnsettled = 0;
+    static uint16_t block[256];
+    for (uint32_t offset = 0; offset < SRAM_SIZE; offset += 512u) {
+        if (!SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + offset, &gSramImage[offset / 2u])) {
+            return false;
+        }
+    }
+
+    for (uint32_t attempt = 0; attempt < SRAM_ATTEMPTS; attempt += 1) {
+        bool matches = true;
+        for (uint32_t offset = 0; offset < SRAM_SIZE; offset += 512u) {
+            uint16_t *image = &gSramImage[offset / 2u];
+            if (!SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + offset, block)) {
+                return false;
+            }
+
+            if (memcmp(block, image, sizeof(block)) != 0) {
+                memcpy(image, block, sizeof(block));
+                matches = false;
+            }
+        }
+
+        if (matches) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Writes 512 bytes of the image at offset into the save, and repeats the
+// write until the data reads back.
+static bool SRAMWriteBlock(uint32_t offset)
+{
+    static uint16_t readback[256];
+    const uint16_t *data = &gSramImage[offset / 2u];
+    gSramWrittenBlocks |= 1ull << (offset / 512u);
+    for (uint32_t attempt = 0; attempt < SRAM_ATTEMPTS; attempt += 1) {
+        SRAMWriteHalfwords(SRAM_ADDRESS_START + offset, data);
+        if (SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + offset, readback) &&
+            (memcmp(readback, data, sizeof(readback)) == 0)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+// Compares the whole SRAM with gSramImage. A block that differs is
+// written again from the image, and the comparison is repeated, up to
+// SRAM_VERIFY_PASSES times. Marks the image valid if the SRAM matches.
+//
+// A data bit that read wrong through the whole image read, for example
+// after a bad contact that has since recovered, makes the blocks with
+// that bit set in the save differ, and writing them from the image would
+// spread the bad bit over the save. A misdirected write changes at most
+// SRAM_REPAIR_BLOCKS blocks, and each changed halfword holds the data of
+// a written block at the place SRAMHalfwordExplained() gives. If more
+// blocks differ, or a halfword differs in another way, the comparison
+// fails without a write.
+static bool SRAMCheckImage(void)
+{
+    static uint16_t block[256];
+    for (uint32_t pass = 0; pass < SRAM_VERIFY_PASSES; pass += 1) {
+        uint32_t differ[SRAM_REPAIR_BLOCKS];
+        uint32_t count = 0;
+        for (uint32_t offset = 0; offset < SRAM_SIZE; offset += 512u) {
+            if ((gSramUnsettled & (1ull << (offset / 512u))) != 0) {
+                continue;
+            }
+
+            if (!SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + offset, block)) {
+                return false;
+            }
+
+            if (memcmp(block, &gSramImage[offset / 2u], sizeof(block)) != 0) {
+                if (count == SRAM_REPAIR_BLOCKS) {
+                    return false;
+                }
+
+                for (uint32_t i = 0; i < 256; i += 1) {
+                    uint32_t h = (offset / 2u) + i;
+                    if ((block[i] != gSramImage[h]) && !SRAMHalfwordExplained(h, block[i])) {
+                        return false;
+                    }
+                }
+
+                differ[count] = offset;
+                count += 1;
+            }
+        }
+
+        if (count == 0) {
+            gSramImageValid = true;
+            gSramWrittenBlocks = 0;
+            return true;
+        }
+
+        for (uint32_t i = 0; i < count; i += 1) {
+            if (!SRAMWriteBlock(differ[i])) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+// Compares the whole SRAM with gSramImage after the FlashRAM probe and the
+// restore of the first 4 bytes. Only those writes can have changed the
+// save. Each writes 2 halfwords at offset 0, or with one bad address bit
+// at an offset with one of bits 1 to 14 set. A difference is written
+// again from the image only if the cart reads as the first halfword of
+// the probe, 0xE100, or of the restored head at such an offset, or as the
+// second, 0x0000 or the low half of the head, 2 bytes after one, and only
+// up to SRAM_PROBE_HALFWORDS halfwords. Any other difference means that
+// the image or the reads are wrong, and the comparison fails without a
+// write. Marks the image valid if the SRAM matches.
+static bool SRAMCheckProbe(uint32_t head)
+{
+    static uint16_t block[256];
+    for (uint32_t pass = 0; pass < SRAM_VERIFY_PASSES; pass += 1) {
+        uint32_t differ[SRAM_PROBE_HALFWORDS];
+        uint32_t count = 0;
+        for (uint32_t offset = 0; offset < SRAM_SIZE; offset += 512u) {
+            if (!SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + offset, block)) {
+                return false;
+            }
+
+            for (uint32_t i = 0; i < 256; i += 1) {
+                if (block[i] == gSramImage[(offset / 2u) + i]) {
+                    continue;
+                }
+
+                uint32_t h = (offset / 2u) + i;
+                bool first = SRAMAtMostOneBit(h * 2u) &&
+                             ((block[i] == 0xE100) || (block[i] == (uint16_t)(head >> 16)));
+                bool second = (h > 0) && SRAMAtMostOneBit((h - 1u) * 2u) &&
+                              ((block[i] == 0x0000) || (block[i] == (uint16_t)head));
+                bool written = first || second;
+                if (!written || (count == SRAM_PROBE_HALFWORDS)) {
+                    return false;
+                }
+
+                differ[count] = offset;
+                count += 1;
+            }
+        }
+
+        if (count == 0) {
+            gSramImageValid = true;
+            gSramWrittenBlocks = 0;
+            return true;
+        }
+
+        for (uint32_t i = 0; i < count; i += 1) {
+            if (((i == 0) || (differ[i] != differ[i - 1])) && !SRAMWriteBlock(differ[i])) {
+                return false;
+            }
+        }
+    }
+
+    return false;
+}
+
+// With a bad bit in the address of a write, the data is stored in another
+// part of the save, and only the missing write is seen in the read-back.
+// The whole SRAM is therefore read into an image before the first write,
+// and compared with it after each write. After a failed write, the image
+// keeps the data of the host, and the next write repeats the comparison.
+// A block whose write never read back is left out of the comparison until
+// a later write of it reads back, so that its data is never written by a
+// write of another block, and a write of another block does not fail on
+// it.
+bool SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip)
+{
+    if (address >= SRAM_SIZE) {
+        return false;
+    }
+
+    if (!gSramImageValid) {
+        if (!SRAMReadImage()) {
+            return false;
+        }
+
+        gSramImageValid = true;
+    }
+
+    uint16_t *data = &gSramImage[address / 2u];
+    for (uint32_t i = 0; i < 256; i += 1) {
+        uint16_t value = (uint16_t)(buffer[i * 2] | (buffer[i * 2 + 1] << 8));
+        data[i] = (flip != false) ? flip16(value) : value;
+    }
+
+    uint64_t bit = 1ull << (address / 512u);
+    if (!SRAMWriteBlock(address)) {
+        gSramUnsettled |= bit;
+        return false;
+    }
+
+    gSramUnsettled &= ~bit;
+    return SRAMCheckImage();
 }
 
 bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip)
@@ -1129,15 +1456,17 @@ bool FlashRamRead512B(uint32_t address, uint16_t *buffer, bool flip)
     return true;
 }
 
-void SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip)
+bool SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip)
 {
-    address += 0x08000000;
-    set_address(address);
-    for (uint32_t i = 0; i < 256; i += 1) {
-        if (flip != false) {
-            buffer[i] = flip16(read16());
-        } else {
-            buffer[i] = read16();
+    if (!SRAMReadHalfwordsChecked(SRAM_ADDRESS_START + address, buffer)) {
+        return false;
+    }
+
+    if (flip != false) {
+        for (uint32_t i = 0; i < 256; i += 1) {
+            buffer[i] = flip16(buffer[i]);
         }
     }
+
+    return true;
 }

@@ -60,16 +60,24 @@ bool FlashRamFailed(void);
 // Background work for the main loop: writes back a partly written FlashRAM
 // sector once the host has stopped writing for a moment.
 void cartio_task(void);
-void SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
-void SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);
+// Writes 512 bytes of SRAM at an offset into the save, and repeats the
+// write until the data reads back. The whole SRAM is then compared with
+// an image of the save. Returns false if the data never reads back or the
+// comparison fails.
+bool SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
+
+// Reads 512 bytes of SRAM at an offset into the save until two reads in a
+// row match. Returns false if they never do.
+bool SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);
 
 extern uint32_t gRomSize;
 extern uint32_t readarr[32768];
 extern uint32_t gFramPresent;
 extern uint32_t gSRAMPresent;
 
-// Set if the first 4 bytes of SRAM were written back after the FlashRAM
-// probe at power-up and did not read back.
+// Set if the save was not restored after the FlashRAM probe at power-up:
+// the first 4 bytes did not read back, or the whole SRAM could not be read
+// before the probe or did not match that read after the restore.
 extern bool gSRAMRestoreFailed;
 
 // Set if the cart returned the FlashRAM ID with a flash type outside the
@@ -77,9 +85,11 @@ extern bool gSRAMRestoreFailed;
 extern bool gFlashUnknown;
 
 // Set if the first 4 bytes of SRAM read differently each time at
-// power-up, or read as an undriven bus while the rest of the save address
-// space reads as data. The FlashRAM probe is then skipped, and the cart is
-// listed without a save RAM file.
+// power-up, read as an undriven bus while the rest of the save address
+// space reads as data, or differ from the read of the whole SRAM before
+// the probe. It is also set if that read fails on a cart addressed in
+// bytes. The FlashRAM probe is then skipped, and the cart is listed
+// without a save RAM file.
 extern bool gSaveRamUnstable;
 
 // Set if the two words read after the FlashRAM probe differ each time.

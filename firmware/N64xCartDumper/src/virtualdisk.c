@@ -1057,12 +1057,12 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         // After a failed restore, the original first
                         // 4 bytes are shown so that they can be written
                         // back by hand.
-                        char SramBuf[64];
+                        char SramBuf[96];
                         const char* SramString = (gSRAMPresent != 0) ? OK : NotPresent;
                         if (gSaveRamUnstable) {
                           SramString = "Error, unstable reads, probe skipped, not listed";
                         } else if (gSRAMRestoreFailed) {
-                          snprintf(SramBuf, sizeof(SramBuf), "Error, bytes 0-3 not restored, were %08lX, %s",
+                          snprintf(SramBuf, sizeof(SramBuf), "Error, not restored after the probe, bytes 0-3 were %08lX, %s",
                                    (unsigned long)gSaveHead, gProbeUnstable ? "not listed" : "read-only");
                           SramString = SramBuf;
                         } else if (gProbeUnstable) {
@@ -1127,7 +1127,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                           return READ_ERROR();
                         }
                       } else {
-                        SRAMRead512B(address, (uint16_t*)buf, true);
+                        if (!SRAMRead512B(address, (uint16_t*)buf, true)) {
+                          return READ_ERROR();
+                        }
                       }
                   } else if (cluster >= Z64ROM_CLUSTER_START) {
                       // Read Z64 rom
@@ -1173,7 +1175,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                           return READ_ERROR();
                         }
                       } else {
-                        SRAMRead512B(address, (uint16_t*)buf, false);
+                        if (!SRAMRead512B(address, (uint16_t*)buf, false)) {
+                          return READ_ERROR();
+                        }
                       }
 
                   } else if (cluster == EEPROM_CLUSTER_START) {
@@ -1290,8 +1294,7 @@ int32_t tud_msc_write10_cb(uint8_t lun, uint32_t lba, uint32_t offset,  uint8_t*
                       if (gFramPresent != 0) {
                           written = FlashRamWrite512B(address, buffer, flip);
                       } else {
-                          SRAMWrite512B(address, buffer, flip);
-                          written = true;
+                          written = SRAMWrite512B(address, buffer, flip);
                       }
                   }
 
