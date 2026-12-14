@@ -815,9 +815,13 @@ static volatile uint32_t lock = 0;
 int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf, uint32_t buf_size)
 {
     (void)lun;
-    (void)offset;
-    assert(offset == 0);
-    
+
+    // With CFG_TUD_MSC_EP_BUFSIZE equal to the sector size, each call fills
+    // one whole sector of the volume.
+    if ((lba >= DISK_BLOCK_NUM) || (offset != 0) || (buf_size != SECTOR_SIZE)) {
+        return -1;
+    }
+
     if (!lba) {
         memset(buf, 0, buf_size);
         uint8_t *ptable = buf + SECTOR_SIZE - 2 - 64;
@@ -1027,10 +1031,15 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                       if (!eeprom_read_sector(cluster_offset, buf)) {
                         return -1;
                       }
+                  } else if (cluster > CARTTEST_CLUSTER_START) {
+                      // Past the last file. These clusters are marked bad.
+                      memset(buf, 0, SECTOR_SIZE);
                   } else if (cluster >= FLASHRAMFLIP_CLUSTER_START) {
                       // Read SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAMFLIP_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      if (gFramPresent != 0) {
+                      if (address >= save_ram_size()) {
+                        memset(buf, 0, SECTOR_SIZE);
+                      } else if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, true)) {
                           return -1;
                         }
@@ -1064,7 +1073,9 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                   } else if (cluster >= FLASHRAM_CLUSTER_START) {
                       // Read SRAM/FRAM.
                       uint32_t address = (((uint32_t)cluster - (FLASHRAM_CLUSTER_START)) * CLUSTER_SIZE) + (cluster_offset * SECTOR_SIZE);
-                      if (gFramPresent != 0) {
+                      if (address >= save_ram_size()) {
+                        memset(buf, 0, SECTOR_SIZE);
+                      } else if (gFramPresent != 0) {
                         if (!FlashRamRead512B(address, (uint16_t*)buf, false)) {
                           return -1;
                         }
