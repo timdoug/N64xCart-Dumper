@@ -423,6 +423,33 @@ void cartio_init()
     gpio_set_dir(N64_COLD_RESET, true);
     gpio_put(N64_COLD_RESET, false); 
 
+    // The bus control lines reset to inputs with pull-downs, and the board
+    // doesn't have any pull-ups on them, so /RD and /WR are low at the cart
+    // until they are driven. They are driven to their idle levels here,
+    // before the delay below and before AD0-15 are driven. Each level is
+    // set before the pin becomes an output, and the pulls are changed only
+    // after that, so that each pin goes straight from the reset pull-down
+    // to its idle level.
+    gpio_init(N64_ALEH);
+    gpio_put(N64_ALEH, true);
+    gpio_set_dir(N64_ALEH, true);
+    gpio_set_pulls(N64_ALEH, true, false);
+
+    gpio_init(N64_ALEL);
+    gpio_put(N64_ALEL, false);
+    gpio_set_dir(N64_ALEL, true);
+    gpio_set_pulls(N64_ALEL, true, false);
+
+    gpio_init(N64_READ);
+    gpio_put(N64_READ, true);
+    gpio_set_dir(N64_READ, true);
+    gpio_set_pulls(N64_READ, true, false);
+
+    gpio_init(N64_WRITE);
+    gpio_put(N64_WRITE, true);
+    gpio_set_dir(N64_WRITE, true);
+    gpio_set_pulls(N64_WRITE, true, false);
+
     // Indicate the initialization process through the onboard led.
     volatile int t = 0;
     while(t < 5) {
@@ -447,26 +474,6 @@ void cartio_init()
     gpio_init(N64_PIN44);
     gpio_set_dir(N64_PIN44, GPIO_IN);
     gpio_set_pulls(N64_PIN44, false, false);
-
-    gpio_init(N64_ALEH);
-    gpio_set_dir(N64_ALEH, true);
-    gpio_put(N64_ALEH, true);
-    gpio_set_pulls(N64_ALEH, true, false);
-
-    gpio_init(N64_ALEL);
-    gpio_set_dir(N64_ALEL, true);
-    gpio_put(N64_ALEL, false);
-    gpio_set_pulls(N64_ALEL, true, false);
-
-    gpio_init(N64_READ);
-    gpio_set_dir(N64_READ, true);
-    gpio_put(N64_READ, true);
-    gpio_set_pulls(N64_READ, true, false);
-
-    gpio_init(N64_WRITE);
-    gpio_set_dir(N64_WRITE, true);
-    gpio_put(N64_WRITE, true);
-    gpio_set_pulls(N64_WRITE, true, false);
 
     // Create the AD gpio mask
     address_pin_mask = 0xFFFF;
