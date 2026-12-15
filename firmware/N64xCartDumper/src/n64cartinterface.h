@@ -112,7 +112,7 @@ extern uint16_t gGameCode[6];
 extern uint32_t gChecksum;
 extern const char* gCICName;
 
-inline uint16_t flip16(uint16_t value)
+static inline uint16_t flip16(uint16_t value)
 {
     return (uint16_t)((uint16_t)(value) << 8) | (((uint16_t)value) >> 8);
 }
