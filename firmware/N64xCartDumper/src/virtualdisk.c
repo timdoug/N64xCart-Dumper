@@ -7,8 +7,9 @@
  * Z64 are the byteflipped equivalents of the same data as the V64.
  * Filenames are separate to allow direct interaction with emulators and the savegames based on byteflipping modes.
  * ROM.V64 holds the halfwords read from the bus unchanged, which is the v64 byte order.
- * ex When loading ROM.V64 the ROM.EEP will have an incorrect format for the emulator to work. 
- *    However ROMF.Z64 (RomF stands for Rom Flipped) will also have ROMF.EEP and ROMF.FLA flipped the same way as the .Z64.
+ * ROMF.z64 (RomF stands for Rom Flipped) is in z64 byte order. ROM.fla holds the SRAM or
+ * FlashRAM save in the byte order of ROM.V64, and ROMF.ram or ROMF.flash in the byte order
+ * of ROMF.z64. The EEPROM save is not flipped: ROM.eep and ROMF.eeprom hold the same bytes.
  */
 
 #include "bsp/board_api.h"
