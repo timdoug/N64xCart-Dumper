@@ -115,6 +115,49 @@ static uint32_t si_crc32_update(uint32_t c, uint8_t byte) {
     return CrcTable[(c ^ byte) & 0xFF] ^ (c >> 8);
 }
 
+// Number of reads of a ROM sector after the first, until two reads in a
+// row match.
+#define ROM_READ_ATTEMPTS 4u
+
+// Reads 512 bytes of ROM at offset, then the first halfword of the ROM
+// header. Returns true if the header reads as 0x8037.
+static bool ReadRomSector(uint32_t offset, uint16_t *buffer)
+{
+    set_address(CART_ADDRESS_START + offset);
+    for (uint32_t i = 0; i < 256; i += 1) {
+        buffer[i] = read16();
+    }
+
+    set_address(CART_ADDRESS_START);
+    return read16() == 0x8037;
+}
+
+// A cart that has lost contact reads as an undriven bus. From the start
+// of a burst, every halfword reads as the low 16 bits of the address set
+// before it, and after the cart has driven a halfword, the bus keeps that
+// value. The header read sets its own address, so the first halfword of
+// the ROM header then reads as 0x0000 instead of 0x8037. A loss that
+// starts within a sector and ends before the header read gives a good
+// header, so each sector is read until two reads in a row match, each
+// followed by a header of 0x8037.
+bool RomRead512B(uint32_t offset, uint16_t *buffer)
+{
+    // Static, to keep the USB callback within PICO_STACK_SIZE.
+    static uint16_t check[256];
+    bool valid = ReadRomSector(offset, buffer);
+    for (uint32_t attempt = 0; attempt < ROM_READ_ATTEMPTS; attempt += 1) {
+        bool header = ReadRomSector(offset, check);
+        if (valid && header && (memcmp(check, buffer, sizeof(check)) == 0)) {
+            return true;
+        }
+
+        memcpy(buffer, check, sizeof(check));
+        valid = header;
+    }
+
+    return false;
+}
+
 // Number of halfwords compared when checking whether ROM data repeats.
 #define ROM_MIRROR_CHECK_HALFWORDS 32
 

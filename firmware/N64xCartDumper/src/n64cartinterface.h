@@ -70,6 +70,11 @@ bool SRAMWrite512B(uint32_t address, unsigned char *buffer, bool flip);
 // row match. Returns false if they never do.
 bool SRAMRead512B(uint32_t address, uint16_t *buffer, bool flip);
 
+// Reads 512 bytes of ROM at an offset into the ROM until two reads in a
+// row match, each followed by a good read of the ROM header. Returns false
+// if they never do.
+bool RomRead512B(uint32_t offset, uint16_t *buffer);
+
 extern uint32_t gRomSize;
 extern uint32_t gFramPresent;
 extern uint32_t gSRAMPresent;

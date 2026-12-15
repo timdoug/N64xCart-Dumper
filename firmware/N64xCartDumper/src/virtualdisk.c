@@ -1158,10 +1158,12 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         memset(buf, 0, SECTOR_SIZE);
                         return (int32_t)512;
                       }
-                      address += 0x10000000;
-                      set_address(address);
+                      if (!RomRead512B(address, (uint16_t*)buf)) {
+                        return READ_ERROR();
+                      }
+
                       for (uint32_t i = 0; i < 256; i += 1) {
-                          ((uint16_t*)buf)[i] = flip16(read16());
+                          ((uint16_t*)buf)[i] = flip16(((uint16_t*)buf)[i]);
                       }
                   } else if (cluster >= N64ROM_CLUSTER_START) {
                       // Read N64 rom
@@ -1173,12 +1175,10 @@ int32_t tud_msc_read10_cb(uint8_t lun, uint32_t lba, uint32_t offset, void* buf,
                         memset(buf, 0, SECTOR_SIZE);
                         return (int32_t)512;
                       }
-                      address += 0x10000000;
                       uint32_t written = 0;
                       while (buf_size) {
-                        set_address(address);
-                        for (uint32_t i = 0; i < 256; i += 1) {
-                            ((uint16_t*)buf)[i + (((uint32_t)written)/2)] = read16();
+                        if (!RomRead512B(address, &((uint16_t*)buf)[((uint32_t)written) / 2])) {
+                          return READ_ERROR();
                         }
                         buf_size -= 512;
                         address += 512;
