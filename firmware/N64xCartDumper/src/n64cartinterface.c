@@ -307,6 +307,10 @@ static uint32_t DetectRomSizeChecked(void)
 // back after the FlashRAM probe.
 #define SRAM_RESTORE_ATTEMPTS 4u
 
+// Number of times the FlashRAM status command is sent at power-up until
+// the FlashRAM ID reads back.
+#define FLASHRAM_PROBE_ATTEMPTS 3u
+
 enum save_head {
     SAVE_HEAD_DATA,      // read as data
     SAVE_HEAD_OPEN_BUS,  // read as an undriven bus
@@ -572,12 +576,23 @@ void cartio_init()
         gSaveRamUnstable = true;
         gSRAMPresent = false;
     } else if (SaveHeadState == SAVE_HEAD_DATA) {
-        set_address(SRAM_ADDRESS_START + 0x10000);
-        write32(0xE1000000);
-
         // A single bad bit in these words could hide a FlashRAM or skip the
         // restore on an SRAM cart, so they are read until two reads match.
-        bool ProbeKnown = ReadProbeWords(readarr);
+        // After a lost status command, a FlashRAM stays in read array mode
+        // and reads as save data, the same as an SRAM, so the command is
+        // sent again until the FlashRAM ID reads back, up to
+        // FLASHRAM_PROBE_ATTEMPTS times. On an SRAM cart, each command
+        // writes the same 4 bytes, and they are written back below.
+        bool ProbeKnown = false;
+        for (uint32_t probe = 0; probe < FLASHRAM_PROBE_ATTEMPTS; probe += 1) {
+            set_address(SRAM_ADDRESS_START + 0x10000);
+            write32(0xE1000000);
+            ProbeKnown = ReadProbeWords(readarr);
+            if (ProbeKnown && (readarr[0] == 0x11118001)) {
+                break;
+            }
+        }
+
         gFlashType = (readarr[1] & 0xFF);
         if (!ProbeKnown) {
             // The save type is unknown, and the cart is listed without a
@@ -1617,8 +1632,8 @@ static void SRAMWriteHalfwords(uint32_t address, const uint16_t *src)
 #define SRAM_REPAIR_BLOCKS   2u
 
 // Largest number of halfwords written again after the FlashRAM probe at
-// power-up: the probe and the restore of the first 4 bytes each write 2.
-#define SRAM_PROBE_HALFWORDS 4u
+// power-up: each probe and the restore of the first 4 bytes write 2.
+#define SRAM_PROBE_HALFWORDS (2u * (FLASHRAM_PROBE_ATTEMPTS + 1u))
 
 // Image of the whole SRAM. It is read before the first write and holds
 // the data of every write since then. gSramWrittenBlocks has a bit set for
